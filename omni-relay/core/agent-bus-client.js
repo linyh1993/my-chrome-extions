@@ -79,7 +79,8 @@ export function createAgentBusClient(config) {
   const commandSpecs = buildCommandSpecs(commands);
   const alarmName = `agent-bus-poll:${extensionId}`;
   const lockKey = `agentBusLock:${extensionId}`;
-  const periodInMinutes = typeof config.periodInMinutes === 'number' ? config.periodInMinutes : 0.1;
+  const periodInMinutes = typeof config.periodInMinutes === 'number' ? config.periodInMinutes : 0.15;
+  const longPollSeconds = typeof config.longPollSeconds === 'number' ? config.longPollSeconds : 8;
 
   async function getRuntimeConfig() {
     const enabled = typeof config.isEnabled === 'function' ? await config.isEnabled() : true;
@@ -180,9 +181,13 @@ export function createAgentBusClient(config) {
     }
   }
 
-  async function pollOnce() {
+  async function pollOnce(pollOpts) {
     const { enabled, baseUrl, token } = await getRuntimeConfig();
     if (!enabled) return { ok: true, skipped: 'disabled' };
+
+    const waitOnFirst = pollOpts && typeof pollOpts.waitSeconds === 'number'
+      ? pollOpts.waitSeconds
+      : longPollSeconds;
 
     const hasSessionStorage = typeof chrome !== 'undefined' && chrome.storage && chrome.storage.session;
     if (hasSessionStorage) {
@@ -197,6 +202,8 @@ export function createAgentBusClient(config) {
     let processed = 0;
     try {
       for (let round = 0; round < 5; round++) {
+        const waitSec = round === 0 ? Math.max(0, Math.min(20, waitOnFirst)) : 0;
+        const reqTimeoutMs = waitSec > 0 ? (waitSec + 4) * 1000 : 4000;
         let claimRes = null;
         try {
           claimRes = await requestJson(
@@ -208,9 +215,10 @@ export function createAgentBusClient(config) {
               worker_id: getWorkerId(),
               version,
               name,
-              commands: commandSpecs
+              commands: commandSpecs,
+              wait_seconds: waitSec
             },
-            4000,
+            reqTimeoutMs,
             token
           );
         } catch (_) {

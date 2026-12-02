@@ -1,11 +1,34 @@
 'use strict';
 
 const assert = require('assert');
+const fs = require('fs');
+const path = require('path');
 const {
   normalizeBaseUrl,
   buildCommandSpecs,
   createAgentBusClient
 } = require('../shared/agent-bus-client.js');
+
+// 0. Cross-extension AgentBusClient byte-for-byte sync invariant
+{
+  const repoRoot = path.resolve(__dirname, '..', '..');
+  const classicPaths = [
+    path.join(repoRoot, 'feishu-doc-exporter', 'shared', 'agent-bus-client.js'),
+    path.join(repoRoot, 'google-serp-extractor', 'shared', 'agent-bus-client.js'),
+    path.join(repoRoot, 'x-comment-cleaner', 'shared', 'agent-bus-client.js')
+  ];
+  const classicBase = fs.readFileSync(classicPaths[0], 'utf8');
+  for (const p of classicPaths.slice(1)) {
+    assert.strictEqual(fs.readFileSync(p, 'utf8'), classicBase, `Classic AgentBusClient drift: ${p}`);
+  }
+
+  const esmPaths = [
+    path.join(repoRoot, 'omni-relay', 'core', 'agent-bus-client.js'),
+    path.join(repoRoot, 'super-x', 'core', 'agent-bus-client.js')
+  ];
+  const esmBase = fs.readFileSync(esmPaths[0], 'utf8');
+  assert.strictEqual(fs.readFileSync(esmPaths[1], 'utf8'), esmBase, `ESM AgentBusClient drift: ${esmPaths[1]}`);
+}
 
 // 1. Base URL normalization (strips trailing /relay and slashes)
 assert.strictEqual(normalizeBaseUrl('http://127.0.0.1:9090/relay'), 'http://127.0.0.1:9090');
@@ -116,6 +139,11 @@ assert.deepStrictEqual(specs[0].params_schema, { text: 'string' });
     const res = await client.pollOnce();
     assert.strictEqual(res.ok, true);
     assert.strictEqual(res.processed, 1);
+
+    const claimCalls = calls.filter((c) => c.url.endsWith('/api/v1/extensions/commands/claim'));
+    assert.strictEqual(claimCalls.length, 2);
+    assert.strictEqual(claimCalls[0].body.wait_seconds, 8);
+    assert.strictEqual(claimCalls[1].body.wait_seconds, 0);
 
     const progressCall = calls.find((c) => c.url.endsWith('/cmd-001/progress'));
     assert.ok(progressCall && progressCall.body.percent === 50);
