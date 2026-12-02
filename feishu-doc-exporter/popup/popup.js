@@ -186,12 +186,10 @@ async function triggerDirectDirectoryExport() {
   if (currentTabId === null) return;
 
   // If a custom folder is bound but permission is not granted in this session yet,
-  // open the full options runner tab so the OS permission prompt doesn't close the popup!
+  // open the full options runner tab directly so the OS permission prompt doesn't close the popup!
   if (savedDirHandle && savedDirPerm !== 'granted') {
-    await chrome.runtime.sendMessage({
-      type: 'OPEN_EXPORT_RUNNER',
-      tabId: currentTabId
-    });
+    const runnerUrl = chrome.runtime.getURL(`options/options.html?runTabId=${encodeURIComponent(String(currentTabId))}`);
+    await chrome.tabs.create({ url: runnerUrl, active: true });
     window.close();
     return;
   }
@@ -270,8 +268,13 @@ chrome.runtime.onMessage.addListener((msg) => {
   }
 });
 
-els.btnOpenOptions.addEventListener('click', () => {
-  chrome.runtime.openOptionsPage();
+els.btnOpenOptions.addEventListener('click', async () => {
+  try {
+    const url = chrome.runtime.getURL('options/options.html');
+    await chrome.tabs.create({ url, active: true });
+  } catch (err) {
+    showStatus(`无法打开设置页：${err && err.message ? err.message : String(err)}`, 'error');
+  }
 });
 
 els.optAutoScroll.addEventListener('change', saveSettings);
