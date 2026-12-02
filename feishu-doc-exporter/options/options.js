@@ -24,6 +24,14 @@ const els = {
   btnGrantDir: document.getElementById('btn-grant-dir'),
   btnClearDir: document.getElementById('btn-clear-dir'),
 
+  relayBadge: document.getElementById('relay-badge'),
+  optRelayEnabled: document.getElementById('opt-relay-enabled'),
+  inputRelayUrl: document.getElementById('input-relay-url'),
+  inputRelayDir: document.getElementById('input-relay-dir'),
+  btnSaveRelay: document.getElementById('btn-save-relay'),
+  btnTestRelay: document.getElementById('btn-test-relay'),
+  btnPollRelay: document.getElementById('btn-poll-relay'),
+
   inputDownloadSubdir: document.getElementById('input-download-subdir'),
   btnSaveSubdir: document.getElementById('btn-save-subdir'),
 
@@ -83,9 +91,35 @@ function renderDirState() {
   }
 }
 
+async function checkRelayHealth(silent) {
+  try {
+    const res = await chrome.runtime.sendMessage({
+      type: 'RELAY_HEALTH',
+      relayBaseUrl: els.inputRelayUrl.value.trim()
+    });
+    if (res && res.ok) {
+      const queued = (res.data && res.data.queued_jobs) || 0;
+      els.relayBadge.textContent = queued > 0 ? `在线 · 队列 ${queued}` : '在线';
+      els.relayBadge.className = 'badge badge-ok';
+      if (!silent) showToast(`已连接本地中继（${res.baseUrl}）`, 'success');
+      return true;
+    }
+  } catch (_) {
+    // offline
+  }
+  els.relayBadge.textContent = '未启动';
+  els.relayBadge.className = 'badge badge-muted';
+  if (!silent) showToast('未能连接到本地中继，请确认 D:\\omni-relay-server 已在 9090 端口运行', 'error');
+  return false;
+}
+
 async function loadState() {
   const res = await chrome.runtime.sendMessage({ type: 'GET_SETTINGS' });
   currentSettings = (res && res.settings) || {};
+
+  els.optRelayEnabled.checked = currentSettings.relayEnabled !== false;
+  els.inputRelayUrl.value = currentSettings.relayBaseUrl || 'http://127.0.0.1:9090';
+  els.inputRelayDir.value = currentSettings.relayOutputDir || 'D:\\feishu-doc\\exports';
 
   els.inputDownloadSubdir.value = currentSettings.downloadSubdir || 'feishu-exports';
   els.optCreateSubfolder.checked = currentSettings.createSubfolder !== false;
@@ -103,10 +137,14 @@ async function loadState() {
     currentPerm = 'denied';
   }
   renderDirState();
+  await checkRelayHealth(true);
 }
 
 async function savePreferences() {
   const patch = {
+    relayEnabled: els.optRelayEnabled.checked,
+    relayBaseUrl: els.inputRelayUrl.value.trim() || 'http://127.0.0.1:9090',
+    relayOutputDir: els.inputRelayDir.value.trim() || 'D:\\feishu-doc\\exports',
     createSubfolder: els.optCreateSubfolder.checked,
     autoScroll: els.optAutoScroll.checked,
     includeImages: els.optIncludeImages.checked,
@@ -245,6 +283,22 @@ els.btnPickDir.addEventListener('click', pickDirectory);
 els.btnGrantDir.addEventListener('click', grantDirectory);
 els.btnClearDir.addEventListener('click', clearDirectory);
 els.btnSaveSubdir.addEventListener('click', savePreferences);
+
+els.btnSaveRelay.addEventListener('click', async () => {
+  await savePreferences();
+  await checkRelayHealth(false);
+});
+els.btnTestRelay.addEventListener('click', () => checkRelayHealth(false));
+els.btnPollRelay.addEventListener('click', async () => {
+  const res = await chrome.runtime.sendMessage({ type: 'RELAY_POLL_NOW' });
+  if (res && res.ok) {
+    showToast(`队列轮询完成（处理 ${res.processed || 0} 个任务）`, 'success');
+  } else {
+    showToast(`轮询失败：${(res && res.error) || '未知错误'}`, 'error');
+  }
+  await checkRelayHealth(true);
+});
+els.optRelayEnabled.addEventListener('change', savePreferences);
 
 els.optCreateSubfolder.addEventListener('change', savePreferences);
 els.optAutoScroll.addEventListener('change', savePreferences);

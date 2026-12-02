@@ -741,4 +741,18 @@
       );
     }
   });
+  // Expose read-only programmatic facade for OpenCLI / CDP / DevTools scripts
+  Object.defineProperty(window, '__feishuExporter', {
+    value: Object.freeze({
+      version: '1.2.0',
+      inspect: () => handleInspect(),
+      extract: (options = {}) => handleExtract(`api-${Date.now()}`, options),
+      fetchMedia: async (url) => {
+        const loaded = await tryFetchAsDataUrl(url, 'include');
+        return loaded ? { ok: true, ...loaded } : { ok: false };
+      }
+    }),
+    writable: false,
+    configurable: false
+  });
 })();

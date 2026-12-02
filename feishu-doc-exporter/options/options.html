@@ -42,7 +42,37 @@
     <section class="card">
       <div class="section-head">
         <div>
-          <h2>1. 自定义本地导出目录（推荐 · 任意盘符直写免解压）</h2>
+          <h2>1. 本地 Agent 中继服务（推荐 · 无人值守全自动落盘）</h2>
+          <p class="hint">连接本地 <code>omni-relay-server</code>（默认 <code>http://127.0.0.1:9090</code>）后，不仅手动导出零授权弹窗直写硬盘，本地 Agent 也可通过 <code>POST /api/v1/feishu/jobs</code> 自主驱动本插件批量导出飞书文档到任意目录。</p>
+        </div>
+        <span id="relay-badge" class="badge badge-muted">检测中</span>
+      </div>
+
+      <div class="options-list">
+        <label class="option-row">
+          <input type="checkbox" id="opt-relay-enabled" checked>
+          <span>启用本地中继直存与后台自动接单轮询</span>
+        </label>
+      </div>
+      <div class="input-row">
+        <label for="input-relay-url">中继服务地址：</label>
+        <input type="text" id="input-relay-url" value="http://127.0.0.1:9090" placeholder="http://127.0.0.1:9090">
+      </div>
+      <div class="input-row">
+        <label for="input-relay-dir">默认落盘路径：</label>
+        <input type="text" id="input-relay-dir" value="D:\feishu-doc\exports" placeholder="D:\feishu-doc\exports">
+      </div>
+      <div class="dir-buttons" style="margin-top: 12px;">
+        <button id="btn-save-relay" class="btn btn-primary">💾 保存中继配置</button>
+        <button id="btn-test-relay" class="btn btn-secondary">🔌 测试连接</button>
+        <button id="btn-poll-relay" class="btn btn-ghost">⚡ 立即拉取队列</button>
+      </div>
+    </section>
+
+    <section class="card">
+      <div class="section-head">
+        <div>
+          <h2>2. 自定义本地导出目录（无后端时使用 · 任意盘符直写）</h2>
           <p class="hint">基于浏览器 File System Access API，可直接写入任意本地文件夹（例如 <code>D:\feishu-doc\exports</code>），自动生成 <code>&lt;文档名&gt;/&lt;文档名&gt;.md</code> 与 <code>assets/</code> 图片目录。</p>
         </div>
         <span id="dir-perm-badge" class="badge badge-muted">未绑定</span>
@@ -59,7 +89,7 @@
     </section>
 
     <section class="card">
-      <h2>2. Chrome 默认下载子目录（备选 · 零弹窗免授权）</h2>
+      <h2>3. Chrome 默认下载子目录（备选 · 零弹窗免授权）</h2>
       <p class="hint">未绑定本地目录时（以及导出 ZIP / 单文件 MD 时），将静默保存到 Chrome 默认下载目录下的该子文件夹（<code>saveAs: false</code>，不再弹出保存路径窗口）。</p>
       <div class="input-row">
         <label for="input-download-subdir">默认子目录名：</label>
@@ -69,7 +99,7 @@
     </section>
 
     <section class="card">
-      <h2>3. 导出偏好</h2>
+      <h2>4. 导出偏好</h2>
       <div class="options-list">
         <label class="option-row">
           <input type="checkbox" id="opt-create-subfolder" checked>

@@ -38,6 +38,7 @@ let currentTabId = null;
 let currentSettings = {};
 let savedDirHandle = null;
 let savedDirPerm = 'denied';
+let relayOnline = false;
 
 function setButtonsEnabled(enabled) {
   for (const btn of actionButtons) {
@@ -76,6 +77,11 @@ function getSelectedOptions() {
 
 function renderDirBar() {
   const subdir = FsStore.sanitizeSubdir(currentSettings.downloadSubdir, 'feishu-exports');
+  if (currentSettings.relayEnabled !== false && relayOnline) {
+    const outDir = currentSettings.relayOutputDir || 'D:\\feishu-doc\\exports';
+    els.dirTargetText.textContent = `🟢 中继直存：${outDir}`;
+    return;
+  }
   if (savedDirHandle) {
     if (savedDirPerm === 'granted') {
       els.dirTargetText.textContent = `📂 ${savedDirHandle.name}/（已授权 · 直写免解压）`;
@@ -108,6 +114,18 @@ async function loadSettingsAndDir() {
     savedDirHandle = null;
     savedDirPerm = 'denied';
   }
+
+  if (currentSettings.relayEnabled !== false) {
+    try {
+      const h = await chrome.runtime.sendMessage({ type: 'RELAY_HEALTH' });
+      relayOnline = Boolean(h && h.ok);
+    } catch (_) {
+      relayOnline = false;
+    }
+  } else {
+    relayOnline = false;
+  }
+
   renderDirBar();
 }
 
@@ -185,9 +203,11 @@ async function inspectActiveTab() {
 async function triggerDirectDirectoryExport() {
   if (currentTabId === null) return;
 
-  // If a custom folder is bound but permission is not granted in this session yet,
+  const useRelay = currentSettings.relayEnabled !== false && relayOnline;
+
+  // If not using local relay and a custom folder is bound without active permission,
   // open the full options runner tab directly so the OS permission prompt doesn't close the popup!
-  if (savedDirHandle && savedDirPerm !== 'granted') {
+  if (!useRelay && savedDirHandle && savedDirPerm !== 'granted') {
     const runnerUrl = chrome.runtime.getURL(`options/options.html?runTabId=${encodeURIComponent(String(currentTabId))}`);
     await chrome.tabs.create({ url: runnerUrl, active: true });
     window.close();
@@ -196,12 +216,15 @@ async function triggerDirectDirectoryExport() {
 
   clearStatus();
   setButtonsEnabled(false);
-  showProgress(6, '正在启动免解压直存导出...');
+  showProgress(6, useRelay ? '正在启动本地中继直存导出...' : '正在启动免解压直存导出...');
 
   try {
     const opts = getSelectedOptions();
     const res = await FsStore.runDirectExport(currentTabId, {
-      dirHandle: savedDirHandle && savedDirPerm === 'granted' ? savedDirHandle : null,
+      useRelay,
+      relayBaseUrl: currentSettings.relayBaseUrl || 'http://127.0.0.1:9090',
+      relayOutputDir: currentSettings.relayOutputDir || 'D:\\feishu-doc\\exports',
+      dirHandle: !useRelay && savedDirHandle && savedDirPerm === 'granted' ? savedDirHandle : null,
       autoScroll: opts.autoScroll,
       includeImages: opts.includeImages,
       includeFrontmatter: opts.includeFrontmatter,

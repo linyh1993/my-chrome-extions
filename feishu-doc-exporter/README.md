@@ -1,30 +1,60 @@
 # 飞书文档导出助手 (Feishu Doc Exporter)
 
-Chrome Manifest V3 扩展，用于将浏览器中已打开的飞书 / Lark 云文档与知识库页面（`*.feishu.cn` / `*.larkoffice.com` / `*.larksuite.com`）一键导出为 **免解压本地目录（Markdown + `assets/` 图片直存）**、**ZIP 包**、**单文件 Base64 内嵌图 Markdown**、**剪贴板** 或 **原始结构 JSON**。
+Chrome Manifest V3 扩展，用于将飞书 / Lark 云文档与知识库页面（`*.feishu.cn` / `*.larkoffice.com` / `*.larksuite.com`）导出为 **Markdown + 本地 `assets/` 图片**，同时支持**手动一键直存**与**本地 Agent 无人值守自主调度导出**。
 
 ## 核心能力
 
-- **默认导出目录 · 免弹窗免手动解压（v1.1.0）**：
-  - **自定义任意本地目录（推荐）**：在「⚙️ 设置目录」中绑定一次本地目录（例如 `D:\feishu-doc\exports`），基于 File System Access API + IndexedDB 持久化目录句柄，之后点击 **📂 直接导出到目录（免解压）** 即可直接写入 `<目录>/<文档名>/<文档名>.md` 与 `assets/img-001.png`，无需打包 ZIP、无需手动解压。
-  - **Chrome 下载默认子目录（备选零弹窗）**：未绑定本地目录时（或导出 ZIP / 单文件 MD 时），通过 `chrome.downloads`（`saveAs: false`）静默直出到 `<Chrome下载目录>/feishu-exports/<文档名>/`，不再反复弹出保存位置窗口。
-- **双引擎无损提取**：
-  - **主引擎（PageMain 模型引擎）**：通过 MV3 `MAIN` world 桥接直接读取飞书运行时块树（`window.PageMain.blockManager.rootBlockModel`），完整保留标题层级（含折叠标题子内容）、粗体/斜体/删除线/行内代码/公式/超链接/文档提及、有序/无序/待办嵌套列表、代码块（含语言标识）、引用块、高亮块（Callout）、分栏（Grid）、同步块（Synced Block）、表格（GFM）与附件/嵌入链接。
-  - **兜底引擎（虚拟滚动 DOM 引擎）**：遇到旧版或无 `PageMain` 的页面时，滚动遍历并按块 ID 去重采集，防止虚拟列表卸载丢失内容。
-- **长文档自动滚动水合**：自动检测懒加载 `pending` 块并分步滚动触发加载，导出完成后恢复原阅读位置。
-- **图片与画板永久本地化**：
-  - 优先拉取高清原图（`imageManager.fetch` + 扩展权限直拉 + 页面 `blob:` 直读），自动写入 `assets/` 并重写 Markdown 相对路径，避免飞书图片 24h 签名过期。
-  - 支持捕获飞书画板（Whiteboard / SVG / Canvas）为本地图片。
-- **已打开页面免刷新可用**：加载或重载扩展后直接点击工具栏图标，即可按需动态注入到已打开的飞书标签页。
+- **本地 Agent 自主驱动（v1.2.0）**：
+  - **方案 A · `omni-relay-server` 任务队列与直存落盘**：后台 Service Worker 定时轮询 `http://127.0.0.1:9090/api/v1/feishu/jobs/claim`，自动复用或后台打开飞书文档 Tab、滚动加载全部内容、下载全部图片并回传给 `D:\omni-relay-server` 直接写入指定本地目录（默认 `D:\feishu-doc\exports`）。支持 `wait_seconds` 同步等待，本地 Agent 一条 HTTP 请求即可拿到落盘路径。
+  - **方案 B · 页面级编程接口 `window.__feishuExporter`**：在飞书页面 `MAIN` world 暴露只读异步接口（`inspect()` / `extract({ autoScroll })` / `fetchMedia(url)`），供 OpenCLI / Playwright / CDP 直接调用。
+- **三层免解压直存策略（零手动解压）**：
+  1. **本地中继直存**（`omni-relay-server` 在线时优先）：零浏览器权限弹窗，直接写入 `D:\feishu-doc\exports\<文档名>\`。
+  2. **自定义本地目录**（File System Access API + IndexedDB）：无后端时也可直接写入任意本地目录。
+  3. **Chrome 下载默认子目录**（`chrome.downloads` + `saveAs: false`）：零弹窗保存到 `<下载目录>/feishu-exports/<文档名>/`。
+- **双引擎无损提取**：主引擎读取 `window.PageMain.blockManager.rootBlockModel`，兜底引擎滚动收集虚拟列表 DOM；完整支持标题/折叠标题/富文本 `ops`/公式/文档提及/嵌套列表/待办/代码块/引用/Callout/多栏/同步块/表格/图片/画板。
 
-## 本地安装与使用
+## 本地 Agent 调用接口（`omni-relay-server`）
 
-1. 打开 Chrome 地址栏进入 `chrome://extensions`。
-2. 开启右上角 **开发者模式**。
-3. 点击 **加载已解压的扩展程序**，选择目录：`D:\my-chrome-extions\feishu-doc-exporter`（已加载则点卡片上的刷新按钮重载）。
-4. 首次使用建议点右上角扩展图标 → 点 **⚙️ 设置目录** → 选择本地默认导出目录（如 `D:\feishu-doc\exports`）。
-5. 切到已打开的飞书文档 / Wiki 页面，点扩展图标 → **📂 直接导出到目录（免解压 · 推荐）** 即可一键生成 `<文档名>/<文档名>.md` + `assets/`。
+前提：Chrome 已登录飞书账号、已加载本扩展，且 `D:\omni-relay-server` 运行在 `127.0.0.1:9090`。
 
-## 运行测试
+### 1. 一条命令同步触发并等待落盘（PowerShell 示例）
+
+```powershell
+$body = @{
+  url = "https://my.feishu.cn/wiki/EPlHwX8U6iU0oUkj72Ac1h9Snwh"
+  output_dir = "D:\feishu-doc\exports"
+  create_subfolder = $true
+  include_images = $true
+  close_tab_after = $true
+  wait_seconds = 120
+} | ConvertTo-Json
+
+Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:9090/api/v1/feishu/jobs" -ContentType "application/json" -Body $body
+```
+
+### 2. 全部 HTTP 端点
+
+| 方法 | 路径 | 说明 |
+| --- | --- | --- |
+| `GET` | `/api/v1/feishu/health` | 检查中继状态、排队数与 Chrome 插件 worker 心跳 |
+| `POST` | `/api/v1/feishu/jobs` | 派发导出任务（`wait_seconds > 0` 时阻塞等待导出落盘后返回） |
+| `GET` | `/api/v1/feishu/jobs` | 查看最近导出任务列表 |
+| `GET` | `/api/v1/feishu/jobs/{job_id}` | 查询单任务状态、实时进度与落盘路径 |
+| `POST` | `/api/v1/feishu/save` | 直接落盘 Markdown + Base64 图片数组到 `output_dir` |
+
+### 3. OpenCLI / CDP 页面直调接口
+
+在已打开的飞书文档页执行：
+
+```js
+const info = await window.__feishuExporter.inspect();
+const doc = await window.__feishuExporter.extract({ autoScroll: true });
+```
+
+## 本地安装与测试
+
+1. 打开 `chrome://extensions` → 开启开发者模式 → 加载或刷新 `D:\my-chrome-extions\feishu-doc-exporter`。
+2. 运行单元测试：
 
 ```bash
 npm test

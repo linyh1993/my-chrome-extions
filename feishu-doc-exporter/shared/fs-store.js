@@ -308,10 +308,22 @@
     }
   }
 
+  function bytesToBase64(bytes) {
+    const chunkSize = 0x8000;
+    const parts = [];
+    for (let i = 0; i < bytes.length; i += chunkSize) {
+      const slice = bytes.subarray(i, i + chunkSize);
+      parts.push(String.fromCharCode.apply(null, slice));
+    }
+    return btoa(parts.join(''));
+  }
+
   /**
    * Full direct-export pipeline executed from an extension page (popup or options).
-   * Supports writing unpacked files directly into a FileSystemDirectoryHandle OR
-   * silent unpacked download via chrome.downloads into <Downloads>/<downloadSubdir>/<docName>/.
+   * Target priority:
+   *   1. Local omni-relay-server (/api/v1/feishu/save) when options.useRelay is true
+   *   2. Bound FileSystemDirectoryHandle (options.dirHandle)
+   *   3. Silent unpacked save via chrome.downloads (saveAs: false)
    */
   async function runDirectExport(tabId, options = {}) {
     const Converter = root.FeishuMarkdownConverter;
@@ -324,6 +336,9 @@
     const createSubfolder = options.createSubfolder !== false;
     const downloadSubdir = sanitizeSubdir(options.downloadSubdir, 'feishu-exports');
     const dirHandle = options.dirHandle || null;
+    const useRelay = Boolean(options.useRelay);
+    const relayBaseUrl = options.relayBaseUrl || 'http://127.0.0.1:9090';
+    const relayOutputDir = options.relayOutputDir || 'D:\\feishu-doc\\exports';
 
     onProgress(8, '正在读取飞书文档结构...');
     await ensureTabInjected(tabId);
@@ -378,6 +393,48 @@
       createSubfolder,
       downloadSubdir
     });
+
+    if (useRelay) {
+      onProgress(92, `正在通过本地中继直接落盘到 ${relayOutputDir}...`);
+      const relayAssets = assets.map((a) => ({
+        path: a.name,
+        base64: bytesToBase64(a.data),
+        mime_type: a.mimeType || 'image/png'
+      }));
+      const relayRes = await chrome.runtime.sendMessage({
+        type: 'RELAY_SAVE_DIRECT',
+        relayBaseUrl,
+        payload: {
+          title: finalResult.title,
+          source_url: doc.url || '',
+          markdown: finalResult.markdown,
+          output_dir: relayOutputDir,
+          create_subfolder: createSubfolder,
+          assets: relayAssets,
+          stats: finalResult.stats,
+          images_total: initial.media.length,
+          images_downloaded: downloaded,
+          images_failed: failed,
+          engine: doc.engine || 'pagemain'
+        }
+      });
+      if (!relayRes || !relayRes.ok) {
+        throw new Error((relayRes && relayRes.error) || '本地中继落盘失败');
+      }
+      const savedData = relayRes.data || {};
+      onProgress(100, '本地中继落盘完成');
+      return {
+        ok: true,
+        target: 'relay',
+        savedPath: savedData.markdown_path || `${relayOutputDir}\\${paths.markdownFilename}`,
+        title: finalResult.title,
+        stats: finalResult.stats,
+        imagesTotal: initial.media.length,
+        imagesDownloaded: downloaded,
+        imagesFailed: failed,
+        engine: doc.engine
+      };
+    }
 
     if (dirHandle) {
       onProgress(92, `正在直接写入目录 ${dirHandle.name}/${paths.folderSegments.join('/')}...`);
