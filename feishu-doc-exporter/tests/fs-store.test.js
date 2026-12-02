@@ -7,11 +7,20 @@ const {
   writeExportToDirectory
 } = require('../shared/fs-store.js');
 
-// 1. Subdirectory sanitization (no traversal, no illegal chars)
+// 1. Subdirectory & Windows-safe segment sanitization (no traversal, no trailing dots/spaces, MAX_PATH safe)
 {
   assert.strictEqual(sanitizeSubdir('feishu-exports'), 'feishu-exports');
   assert.strictEqual(sanitizeSubdir('../evil/..\\docs/sub*dir/'), 'evil/docs/sub_dir');
   assert.strictEqual(sanitizeSubdir('   ///  '), 'feishu-exports');
+
+  const longTitle = `${'很长的飞书文档标题测试'.repeat(12)}   ...`;
+  const longPaths = buildTargetPaths(longTitle, { createSubfolder: true, downloadSubdir: 'feishu-exports' });
+  assert.ok(longPaths.baseName.length <= 72, `Expected baseName <= 72, got ${longPaths.baseName.length}`);
+  assert.ok(!/[.\s]$/.test(longPaths.baseName), 'baseName must not end with dot or whitespace');
+  assert.ok(longPaths.downloadMarkdownPath.length < 180, 'Download path must stay safely below Windows MAX_PATH');
+
+  const reserved = buildTargetPaths('CON', { createSubfolder: true });
+  assert.strictEqual(reserved.baseName, 'feishu-doc');
 }
 
 // 2. Target path generation (subfolder enabled vs disabled)

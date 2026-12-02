@@ -21,7 +21,18 @@ function sanitizeDownloadPath(rawPath) {
     .split('/')
     .map((seg) => seg.trim())
     .filter((seg) => seg && seg !== '.' && seg !== '..')
-    .map((seg) => seg.replace(/[<>:"/\\|?*\x00-\x1f]/g, '_'));
+    .map((seg) =>
+      seg
+        .replace(/[\u200b-\u200d\ufeff]/g, '')
+        .replace(/[<>:"/\\|?*\x00-\x1f]/g, '_')
+        .replace(/\s+/g, ' ')
+        .trim()
+        .slice(0, 80)
+        .trim()
+        .replace(/^\.+|\.+$/g, '')
+        .trim()
+    )
+    .filter(Boolean);
   return parts.join('/') || 'feishu-exports/feishu-doc.md';
 }
 

@@ -10,13 +10,24 @@
   const STORE_NAME = 'handles';
   const DIR_KEY = 'exportDir';
 
-  function sanitizeSegment(raw, fallback) {
-    const cleaned = String(raw || '')
+  const RESERVED_WIN_NAMES = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])$/i;
+
+  function sanitizeSegment(raw, fallback, maxLen) {
+    const limit = typeof maxLen === 'number' && maxLen > 8 ? maxLen : 80;
+    let cleaned = String(raw || '')
+      .replace(/[\u200b-\u200d\ufeff]/g, '')
       .replace(/[<>:"/\\|?*\x00-\x1f]/g, '_')
       .replace(/\s+/g, ' ')
       .trim()
-      .replace(/^\.+|\.+$/g, '');
-    return (cleaned || fallback || 'feishu-doc').slice(0, 120);
+      .slice(0, limit)
+      .trim()
+      .replace(/^\.+|\.+$/g, '')
+      .trim();
+
+    if (!cleaned || RESERVED_WIN_NAMES.test(cleaned)) {
+      cleaned = fallback || 'feishu-doc';
+    }
+    return cleaned;
   }
 
   function sanitizeSubdir(raw, fallback) {
@@ -25,14 +36,14 @@
       .split('/')
       .map((seg) => seg.trim())
       .filter((seg) => seg && seg !== '.' && seg !== '..')
-      .map((seg) => sanitizeSegment(seg, ''));
+      .map((seg) => sanitizeSegment(seg, '', 48));
     const valid = parts.filter(Boolean);
     if (valid.length === 0) return fallback || 'feishu-exports';
     return valid.join('/');
   }
 
   function buildTargetPaths(title, options = {}) {
-    const baseName = sanitizeSegment(title, 'feishu-doc');
+    const baseName = sanitizeSegment(title, 'feishu-doc', 72);
     const createSubfolder = options.createSubfolder !== false;
     const downloadSubdir = sanitizeSubdir(options.downloadSubdir, 'feishu-exports');
 
@@ -199,16 +210,6 @@
     return { bytes: new TextEncoder().encode(decodeURIComponent(body)), mimeType };
   }
 
-  function bytesToBase64(bytes) {
-    const chunkSize = 0x8000;
-    const parts = [];
-    for (let i = 0; i < bytes.length; i += chunkSize) {
-      const slice = bytes.subarray(i, i + chunkSize);
-      parts.push(String.fromCharCode.apply(null, slice));
-    }
-    return btoa(parts.join(''));
-  }
-
   function detectMime(bytes, headerMime) {
     if (bytes && bytes.length >= 12) {
       if (bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47) return 'image/png';
@@ -279,6 +280,31 @@
         files: ['shared/zip-builder.js', 'shared/markdown-converter.js', 'content/content.js']
       });
       return await chrome.tabs.sendMessage(tabId, { type: 'INSPECT_DOC' });
+    }
+  }
+
+  async function downloadBlobDirectly(blob, filename) {
+    if (!chrome.downloads || typeof chrome.downloads.download !== 'function') {
+      throw new Error('当前扩展缺少 downloads 权限，请前往 chrome://extensions 重载扩展后重试');
+    }
+    const blobUrl = URL.createObjectURL(blob);
+    try {
+      const downloadId = await chrome.downloads.download({
+        url: blobUrl,
+        filename,
+        saveAs: false,
+        conflictAction: 'overwrite'
+      });
+      if (!downloadId) {
+        throw new Error(`chrome.downloads 未返回有效任务 ID (${filename})`);
+      }
+      return downloadId;
+    } catch (err) {
+      const msg = err && err.message ? err.message : String(err);
+      throw new Error(`保存文件失败 (${filename}): ${msg}`);
+    } finally {
+      // Delay revocation so Chrome download manager finishes reading the blob stream
+      setTimeout(() => URL.revokeObjectURL(blobUrl), 15000);
     }
   }
 
@@ -378,29 +404,17 @@
       };
     }
 
-    // Fallback: direct unpacked save via chrome.downloads (saveAs: false, zero manual unzip!)
+    // Fallback: direct unpacked save via chrome.downloads (Blob URL, saveAs: false, zero manual unzip!)
     onProgress(90, `正在静默保存到下载目录 ${paths.downloadPrefix}/...`);
-    const mdBytes = new TextEncoder().encode(finalResult.markdown);
-    const mdDataUrl = `data:text/markdown;charset=utf-8;base64,${bytesToBase64(mdBytes)}`;
-    const mdRes = await chrome.runtime.sendMessage({
-      type: 'DOWNLOAD_FILE_DATA',
-      dataUrl: mdDataUrl,
-      filename: paths.downloadMarkdownPath
-    });
-    if (!mdRes || !mdRes.ok) {
-      throw new Error((mdRes && mdRes.error) || '保存 Markdown 文件失败');
-    }
+    const mdBlob = new Blob([finalResult.markdown], { type: 'text/markdown;charset=utf-8' });
+    await downloadBlobDirectly(mdBlob, paths.downloadMarkdownPath);
 
     for (let i = 0; i < assets.length; i++) {
       const asset = assets[i];
       const pct = 90 + Math.round(((i + 1) / Math.max(1, assets.length)) * 9);
       onProgress(pct, `正在保存图片文件 (${i + 1}/${assets.length})...`);
-      const dataUrl = `data:${asset.mimeType};base64,${bytesToBase64(asset.data)}`;
-      await chrome.runtime.sendMessage({
-        type: 'DOWNLOAD_FILE_DATA',
-        dataUrl,
-        filename: paths.downloadAssetPath(asset.name)
-      });
+      const imgBlob = new Blob([asset.data], { type: asset.mimeType || 'image/png' });
+      await downloadBlobDirectly(imgBlob, paths.downloadAssetPath(asset.name));
     }
 
     onProgress(100, '导出完成');
