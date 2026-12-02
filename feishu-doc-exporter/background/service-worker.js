@@ -454,7 +454,6 @@ const feishuBus = AgentBus.createAgentBusClient({
   extensionId: 'feishu-doc-exporter',
   name: '飞书文档导出助手 (Feishu Doc Exporter)',
   getBaseUrl: async () => (await getSettings()).relayBaseUrl,
-  isEnabled: async () => (await getSettings()).relayEnabled !== false,
   commands: {
     'feishu.export': {
       description: '打开或复用飞书/Lark文档页，自动滚动加载并导出 Markdown + 本地图片到指定目录',
@@ -695,12 +694,14 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
   if (request.type === 'RELAY_POLL_NOW') {
     (async () => {
       try {
+        await feishuBus.connectWs();
         const [legacyRes, busRes] = await Promise.all([
           pollRelayQueueOnce(),
-          feishuBus.pollOnce()
+          feishuBus.pollOnce({ waitSeconds: 0 })
         ]);
         sendResponse({
           ok: true,
+          wsConnected: feishuBus.isWsOpen(),
           processed: (legacyRes.processed || 0) + (busRes.processed || 0)
         });
       } catch (err) {

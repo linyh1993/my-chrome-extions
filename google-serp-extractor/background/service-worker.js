@@ -168,6 +168,9 @@ if (globalThis.AgentBusClient) {
       const stored = await chrome.storage.local.get(STORAGE_KEYS.ENDPOINT_URL);
       return stored[STORAGE_KEYS.ENDPOINT_URL] || 'http://127.0.0.1:9090';
     },
+    onConfigUpdate: async (cfg) => {
+      await chrome.storage.local.set({ [STORAGE_KEYS.AUTO_SYNC]: Boolean(cfg.auto_report) });
+    },
     commands: {
       'serp.list_tabs': {
         description: '列出当前已打开的所有 Google 搜索标签页',

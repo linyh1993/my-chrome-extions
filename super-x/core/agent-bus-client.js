@@ -1,15 +1,29 @@
 /**
- * Unified Agent Bus Client for Chrome MV3 Extensions (ES Module flavor).
- * Identical protocol to shared/agent-bus-client.js for "type": "module" Service Workers.
+ * Unified IoT-Style Agent Bus Client for Chrome MV3 Extensions (ES Module flavor).
+ * Full-duplex WebSocket channel (ws://127.0.0.1:9090/api/v1/extensions/ws) + HTTP fallback.
  */
 
 export const DEFAULT_BASE_URL = 'http://127.0.0.1:9090';
 const LOCK_STALE_MS = 240000;
+const MAX_WS_RESULT_CHARS = 256 * 1024;
+export const DEFAULT_DEVICE_CONFIG = {
+  auto_report: false,
+  heartbeat_interval_sec: 20,
+  extra: {}
+};
 
 export function normalizeBaseUrl(raw) {
   const cleaned = String(raw || '').trim().replace(/\/+$/, '');
   if (!/^https?:\/\//i.test(cleaned)) return DEFAULT_BASE_URL;
   return cleaned.replace(/\/relay$/i, '');
+}
+
+export function toWebSocketUrl(httpBaseUrl, token) {
+  const wsBase = normalizeBaseUrl(httpBaseUrl)
+    .replace(/^https:\/\//i, 'wss://')
+    .replace(/^http:\/\//i, 'ws://');
+  const url = `${wsBase}/api/v1/extensions/ws`;
+  return token ? `${url}?token=${encodeURIComponent(token)}` : url;
 }
 
 export function buildCommandSpecs(commandsMap) {
@@ -77,18 +91,27 @@ export function createAgentBusClient(config) {
   );
   const commands = config.commands || {};
   const commandSpecs = buildCommandSpecs(commands);
-  const alarmName = `agent-bus-poll:${extensionId}`;
+  const alarmName = `agent-bus-watchdog:${extensionId}`;
   const lockKey = `agentBusLock:${extensionId}`;
-  const periodInMinutes = typeof config.periodInMinutes === 'number' ? config.periodInMinutes : 0.15;
+  const configStorageKey = `agentBusConfig:${extensionId}`;
+  const periodInMinutes = typeof config.periodInMinutes === 'number' ? config.periodInMinutes : 0.5;
   const longPollSeconds = typeof config.longPollSeconds === 'number' ? config.longPollSeconds : 8;
+  const WebSocketCtor = config.WebSocketCtor || (typeof WebSocket !== 'undefined' ? WebSocket : null);
+
+  let ws = null;
+  let heartbeatTimer = null;
+  let reconnectTimer = null;
+  let reconnectDelayMs = 2000;
+  let cachedConfig = { ...DEFAULT_DEVICE_CONFIG };
+  let activeRuntime = { baseUrl: DEFAULT_BASE_URL, token: '' };
 
   async function getRuntimeConfig() {
-    const enabled = typeof config.isEnabled === 'function' ? await config.isEnabled() : true;
     const baseUrl = normalizeBaseUrl(
       typeof config.getBaseUrl === 'function' ? await config.getBaseUrl() : DEFAULT_BASE_URL
     );
     const token = typeof config.getToken === 'function' ? String((await config.getToken()) || '') : '';
-    return { enabled: Boolean(enabled), baseUrl, token };
+    activeRuntime = { baseUrl, token };
+    return { baseUrl, token };
   }
 
   function getWorkerId() {
@@ -98,23 +121,105 @@ export function createAgentBusClient(config) {
     return `${extensionId}-${idPart}`;
   }
 
-  async function ensureAlarm() {
-    if (typeof chrome === 'undefined' || !chrome.alarms) return;
-    const { enabled } = await getRuntimeConfig();
-    if (enabled) {
-      await chrome.alarms.create(alarmName, { periodInMinutes });
-    } else {
-      await chrome.alarms.clear(alarmName);
+  async function loadDeviceConfig() {
+    if (typeof chrome !== 'undefined' && chrome.storage && chrome.storage.local) {
+      try {
+        const data = await chrome.storage.local.get(configStorageKey);
+        if (data && data[configStorageKey]) {
+          cachedConfig = { ...DEFAULT_DEVICE_CONFIG, ...data[configStorageKey] };
+        }
+      } catch (_) {
+        // ignore
+      }
+    }
+    return { ...cachedConfig };
+  }
+
+  async function applyServerConfig(nextConfig) {
+    if (!nextConfig || typeof nextConfig !== 'object') return cachedConfig;
+    const merged = {
+      auto_report: Boolean(nextConfig.auto_report),
+      heartbeat_interval_sec: Math.max(5, Math.min(120, Number(nextConfig.heartbeat_interval_sec) || 20)),
+      extra: nextConfig.extra && typeof nextConfig.extra === 'object' ? { ...nextConfig.extra } : {}
+    };
+    const prevHeartbeat = cachedConfig.heartbeat_interval_sec;
+    cachedConfig = merged;
+
+    if (typeof chrome !== 'undefined' && chrome.storage && chrome.storage.local) {
+      try {
+        await chrome.storage.local.set({ [configStorageKey]: merged });
+      } catch (_) {
+        // ignore
+      }
+    }
+
+    if (ws && ws.readyState === 1 && prevHeartbeat !== merged.heartbeat_interval_sec) {
+      startHeartbeatTimer();
+    }
+
+    if (typeof config.onConfigUpdate === 'function') {
+      try {
+        await config.onConfigUpdate(merged);
+      } catch (_) {
+        // keep control channel resilient
+      }
+    }
+    return merged;
+  }
+
+  function isWsOpen() {
+    return Boolean(ws && ws.readyState === 1);
+  }
+
+  function sendWsFrame(frame) {
+    if (!isWsOpen()) return false;
+    try {
+      ws.send(JSON.stringify(frame));
+      return true;
+    } catch (_) {
+      return false;
     }
   }
 
-  async function reportProgress(baseUrl, token, commandId, percent, detail) {
+  function stopHeartbeatTimer() {
+    if (heartbeatTimer !== null) {
+      clearInterval(heartbeatTimer);
+      heartbeatTimer = null;
+    }
+  }
+
+  function startHeartbeatTimer() {
+    stopHeartbeatTimer();
+    const intervalMs = Math.max(5, Math.min(120, cachedConfig.heartbeat_interval_sec || 20)) * 1000;
+    heartbeatTimer = setInterval(() => {
+      if (!sendWsFrame({ type: 'ping', ts: new Date().toISOString() })) {
+        stopHeartbeatTimer();
+      }
+    }, intervalMs);
+  }
+
+  function scheduleReconnect() {
+    if (reconnectTimer !== null) return;
+    const delay = reconnectDelayMs;
+    reconnectDelayMs = Math.min(20000, Math.round(reconnectDelayMs * 1.8));
+    reconnectTimer = setTimeout(() => {
+      reconnectTimer = null;
+      connectWs();
+    }, delay);
+  }
+
+  async function reportProgress(baseUrl, token, commandId, percent, detail, preferWs) {
+    const pct = Math.max(0, Math.min(100, Number(percent) || 0));
+    const text = String(detail || '');
+    if (preferWs && sendWsFrame({ type: 'command.progress', command_id: commandId, percent: pct, detail: text })) {
+      return;
+    }
     try {
       await requestJson(
         baseUrl,
         `/api/v1/extensions/commands/${encodeURIComponent(commandId)}/progress`,
         'POST',
-        { percent: Math.max(0, Math.min(100, Number(percent) || 0)), detail: String(detail || '') },
+        { percent: pct, detail: text },
         5000,
         token
       );
@@ -123,17 +228,20 @@ export function createAgentBusClient(config) {
     }
   }
 
-  async function executeClaimedCommand(baseUrl, token, cmd) {
+  async function executeCommand(baseUrl, token, cmd, preferWs) {
     const handler = resolveHandler(commands, cmd.command);
     if (!handler) {
-      await requestJson(
-        baseUrl,
-        `/api/v1/extensions/commands/${encodeURIComponent(cmd.command_id)}/fail`,
-        'POST',
-        { error: `Unsupported command "${cmd.command}" on extension "${extensionId}"` },
-        10000,
-        token
-      );
+      const errMsg = `Unsupported command "${cmd.command}" on extension "${extensionId}"`;
+      if (!preferWs || !sendWsFrame({ type: 'command.error', command_id: cmd.command_id, error: errMsg })) {
+        await requestJson(
+          baseUrl,
+          `/api/v1/extensions/commands/${encodeURIComponent(cmd.command_id)}/fail`,
+          'POST',
+          { error: errMsg },
+          10000,
+          token
+        );
+      }
       return;
     }
 
@@ -142,49 +250,146 @@ export function createAgentBusClient(config) {
         commandId: cmd.command_id,
         command: cmd.command,
         preset: cmd.preset || null,
-        reportProgress: (percent, detail) => reportProgress(baseUrl, token, cmd.command_id, percent, detail)
+        deviceConfig: { ...cachedConfig },
+        reportProgress: (percent, detail) =>
+          reportProgress(baseUrl, token, cmd.command_id, percent, detail, preferWs)
       };
       const rawOutput = await handler(cmd.params || {}, ctx);
 
       let payload = { result: rawOutput };
+      let hasArtifacts = false;
       if (rawOutput && typeof rawOutput === 'object' && rawOutput.__busEnvelope === true) {
+        hasArtifacts = Array.isArray(rawOutput.artifacts) && rawOutput.artifacts.length > 0;
         payload = {
           result: rawOutput.result,
           output_dir: rawOutput.outputDir || undefined,
           subfolder: rawOutput.subfolder || undefined,
-          artifacts: Array.isArray(rawOutput.artifacts) ? rawOutput.artifacts : []
+          artifacts: hasArtifacts ? rawOutput.artifacts : []
         };
       }
 
-      await requestJson(
-        baseUrl,
-        `/api/v1/extensions/commands/${encodeURIComponent(cmd.command_id)}/complete`,
-        'POST',
-        payload,
-        60000,
-        token
-      );
-    } catch (err) {
-      const message = err && err.message ? err.message : String(err);
-      try {
+      let sentViaWs = false;
+      if (preferWs && !hasArtifacts && isWsOpen()) {
+        const serialized = JSON.stringify({
+          type: 'command.result',
+          command_id: cmd.command_id,
+          result: payload.result
+        });
+        if (serialized.length <= MAX_WS_RESULT_CHARS) {
+          try {
+            ws.send(serialized);
+            sentViaWs = true;
+          } catch (_) {
+            sentViaWs = false;
+          }
+        }
+      }
+
+      if (!sentViaWs) {
         await requestJson(
           baseUrl,
-          `/api/v1/extensions/commands/${encodeURIComponent(cmd.command_id)}/fail`,
+          `/api/v1/extensions/commands/${encodeURIComponent(cmd.command_id)}/complete`,
           'POST',
-          { error: message },
-          10000,
+          payload,
+          60000,
           token
         );
-      } catch (_) {
-        // ignore if relay went offline
+      }
+    } catch (err) {
+      const message = err && err.message ? err.message : String(err);
+      if (!preferWs || !sendWsFrame({ type: 'command.error', command_id: cmd.command_id, error: message })) {
+        try {
+          await requestJson(
+            baseUrl,
+            `/api/v1/extensions/commands/${encodeURIComponent(cmd.command_id)}/fail`,
+            'POST',
+            { error: message },
+            10000,
+            token
+          );
+        } catch (_) {
+          // ignore if relay went offline
+        }
       }
     }
   }
 
-  async function pollOnce(pollOpts) {
-    const { enabled, baseUrl, token } = await getRuntimeConfig();
-    if (!enabled) return { ok: true, skipped: 'disabled' };
+  async function connectWs() {
+    if (!WebSocketCtor) return false;
+    if (ws && (ws.readyState === 0 || ws.readyState === 1)) {
+      return true;
+    }
 
+    await loadDeviceConfig();
+    const { baseUrl, token } = await getRuntimeConfig();
+    const wsUrl = toWebSocketUrl(baseUrl, token);
+
+    let socket = null;
+    try {
+      socket = new WebSocketCtor(wsUrl);
+    } catch (_) {
+      scheduleReconnect();
+      return false;
+    }
+
+    ws = socket;
+
+    socket.addEventListener('open', () => {
+      if (ws !== socket) return;
+      reconnectDelayMs = 2000;
+      sendWsFrame({
+        type: 'hello',
+        extension_id: extensionId,
+        worker_id: getWorkerId(),
+        version,
+        name,
+        commands: commandSpecs
+      });
+      startHeartbeatTimer();
+    });
+
+    socket.addEventListener('message', (event) => {
+      if (ws !== socket) return;
+      let frame = null;
+      try {
+        frame = JSON.parse(typeof event.data === 'string' ? event.data : String(event.data || ''));
+      } catch (_) {
+        return;
+      }
+      if (!frame || typeof frame !== 'object') return;
+
+      if (frame.type === 'hello.ack' || frame.type === 'config.push') {
+        if (frame.config) {
+          applyServerConfig(frame.config);
+        }
+        return;
+      }
+
+      if (frame.type === 'command.dispatch' && frame.command) {
+        executeCommand(activeRuntime.baseUrl, activeRuntime.token, frame.command, true);
+      }
+    });
+
+    const handleDisconnect = () => {
+      if (ws === socket) {
+        ws = null;
+        stopHeartbeatTimer();
+        scheduleReconnect();
+      }
+    };
+
+    socket.addEventListener('close', handleDisconnect);
+    socket.addEventListener('error', handleDisconnect);
+    return true;
+  }
+
+  async function ensureWatchdogAlarm() {
+    if (typeof chrome === 'undefined' || !chrome.alarms) return;
+    await chrome.alarms.create(alarmName, { periodInMinutes });
+  }
+
+  async function pollOnce(pollOpts) {
+    const { baseUrl, token } = await getRuntimeConfig();
     const waitOnFirst = pollOpts && typeof pollOpts.waitSeconds === 'number'
       ? pollOpts.waitSeconds
       : longPollSeconds;
@@ -225,13 +430,17 @@ export function createAgentBusClient(config) {
           break;
         }
 
+        if (claimRes && claimRes.data && claimRes.data.config) {
+          await applyServerConfig(claimRes.data.config);
+        }
+
         const cmd = claimRes && claimRes.data && claimRes.data.command;
         if (!cmd) break;
 
         if (hasSessionStorage) {
           await chrome.storage.session.set({ [lockKey]: Date.now() });
         }
-        await executeClaimedCommand(baseUrl, token, cmd);
+        await executeCommand(baseUrl, token, cmd, false);
         processed += 1;
       }
       return { ok: true, processed };
@@ -242,42 +451,83 @@ export function createAgentBusClient(config) {
     }
   }
 
+  async function sendTelemetry(eventType, payload) {
+    const cfg = await loadDeviceConfig();
+    if (!cfg.auto_report) {
+      return { sent: false, reason: 'auto_report_disabled' };
+    }
+    const ok = sendWsFrame({
+      type: 'telemetry',
+      event_type: String(eventType || 'event'),
+      payload: payload !== undefined ? payload : null,
+      ts: new Date().toISOString()
+    });
+    return { sent: ok, reason: ok ? 'ok' : 'ws_disconnected' };
+  }
+
+  async function isAutoReportEnabled() {
+    const cfg = await loadDeviceConfig();
+    return Boolean(cfg.auto_report);
+  }
+
   function start() {
     if (typeof chrome === 'undefined') return;
+    const boot = async () => {
+      try {
+        await ensureWatchdogAlarm();
+        await connectWs();
+      } catch (_) {
+        // ignore boot errors
+      }
+    };
+
     if (chrome.runtime && chrome.runtime.onInstalled) {
-      chrome.runtime.onInstalled.addListener(async () => {
-        await ensureAlarm();
-        await pollOnce();
-      });
+      chrome.runtime.onInstalled.addListener(boot);
     }
     if (chrome.runtime && chrome.runtime.onStartup) {
-      chrome.runtime.onStartup.addListener(async () => {
-        await ensureAlarm();
-        await pollOnce();
-      });
+      chrome.runtime.onStartup.addListener(boot);
     }
     if (chrome.alarms && chrome.alarms.onAlarm) {
       chrome.alarms.onAlarm.addListener(async (alarm) => {
         if (alarm && alarm.name === alarmName) {
-          await pollOnce();
+          if (!isWsOpen()) {
+            await connectWs();
+          } else {
+            sendWsFrame({ type: 'ping', ts: new Date().toISOString() });
+          }
         }
       });
     }
-    (async () => {
+    boot();
+  }
+
+  function disconnect() {
+    stopHeartbeatTimer();
+    if (reconnectTimer !== null) {
+      clearTimeout(reconnectTimer);
+      reconnectTimer = null;
+    }
+    if (ws) {
       try {
-        await ensureAlarm();
-        await pollOnce();
+        ws.close();
       } catch (_) {
-        // ignore boot errors
+        // ignore
       }
-    })();
+      ws = null;
+    }
   }
 
   return {
     extensionId,
     commandSpecs,
-    ensureAlarm,
+    connectWs,
+    disconnect,
+    isWsOpen,
+    ensureAlarm: ensureWatchdogAlarm,
     pollOnce,
+    getDeviceConfig: loadDeviceConfig,
+    isAutoReportEnabled,
+    sendTelemetry,
     start
   };
 }

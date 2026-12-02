@@ -223,6 +223,13 @@ const omniBus = createAgentBusClient({
   extensionId: 'omni-relay',
   name: 'Omni Relay 多平台抓包中继器',
   getBaseUrl: async () => (await getSettings()).endpointUrl || 'http://127.0.0.1:9090',
+  onConfigUpdate: async (cfg) => {
+    const cur = await getSettings();
+    const desired = Boolean(cfg.auto_report);
+    if (cur.enabled !== desired) {
+      await saveSettings({ ...cur, enabled: desired });
+    }
+  },
   commands: {
     'relay.status': {
       description: '查看 Omni Relay 配置、已挂载 CDP 抓包的标签页与采集指标',

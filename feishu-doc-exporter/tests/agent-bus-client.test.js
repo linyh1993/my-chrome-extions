@@ -155,6 +155,90 @@ assert.deepStrictEqual(specs[0].params_schema, { text: 'string' });
     assert.strictEqual(completeCall.body.artifacts[0].path, 'Hello.md');
     assert.strictEqual(completeCall.body.result.saved, true);
 
+    // 4. Full-duplex WebSocket mode: hello -> hello.ack(auto_report=false) -> config.push(true) -> command.dispatch -> command.result
+    const wsSent = [];
+    let mockSocketInstance = null;
+    class MockWebSocket {
+      constructor(url) {
+        this.url = url;
+        this.readyState = 0;
+        this.listeners = {};
+        mockSocketInstance = this;
+      }
+      addEventListener(type, fn) {
+        (this.listeners[type] = this.listeners[type] || []).push(fn);
+      }
+      emit(type, ev) {
+        for (const fn of this.listeners[type] || []) fn(ev);
+      }
+      send(raw) {
+        wsSent.push(JSON.parse(raw));
+      }
+      close() {
+        this.readyState = 3;
+      }
+    }
+
+    let lastPushedCfg = null;
+    const wsClient = createAgentBusClient({
+      extensionId: 'demo-ws',
+      name: 'Demo WS',
+      WebSocketCtor: MockWebSocket,
+      onConfigUpdate: (cfg) => {
+        lastPushedCfg = cfg;
+      },
+      commands: {
+        'demo.ping': async (params) => ({ echo: params.msg })
+      }
+    });
+
+    await wsClient.connectWs();
+    assert.strictEqual(mockSocketInstance.url, 'ws://127.0.0.1:9090/api/v1/extensions/ws');
+    mockSocketInstance.readyState = 1;
+    mockSocketInstance.emit('open', {});
+    assert.strictEqual(wsSent[0].type, 'hello');
+    assert.strictEqual(wsSent[0].extension_id, 'demo-ws');
+
+    // Server sends hello.ack with auto_report=false
+    mockSocketInstance.emit('message', {
+      data: JSON.stringify({
+        type: 'hello.ack',
+        config: { auto_report: false, heartbeat_interval_sec: 20, extra: {} }
+      })
+    });
+    await new Promise((r) => setTimeout(r, 10));
+    assert.strictEqual(await wsClient.isAutoReportEnabled(), false);
+    const mutedTelemetry = await wsClient.sendTelemetry('test_event', { n: 1 });
+    assert.strictEqual(mutedTelemetry.sent, false);
+    assert.strictEqual(mutedTelemetry.reason, 'auto_report_disabled');
+
+    // Even with auto_report=false, server-dispatched commands STILL execute and return over WS
+    mockSocketInstance.emit('message', {
+      data: JSON.stringify({
+        type: 'command.dispatch',
+        command: { command_id: 'cmd-ws-1', command: 'demo.ping', params: { msg: 'hello-iot' } }
+      })
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    const wsResult = wsSent.find((f) => f.type === 'command.result' && f.command_id === 'cmd-ws-1');
+    assert.ok(wsResult, 'Expected command.result over WebSocket');
+    assert.strictEqual(wsResult.result.echo, 'hello-iot');
+
+    // Server pushes config.push(auto_report=true) -> callback fires & telemetry is enabled
+    mockSocketInstance.emit('message', {
+      data: JSON.stringify({
+        type: 'config.push',
+        config: { auto_report: true, heartbeat_interval_sec: 15, extra: { mode: 'active' } }
+      })
+    });
+    await new Promise((r) => setTimeout(r, 10));
+    assert.strictEqual(lastPushedCfg.auto_report, true);
+    assert.strictEqual(lastPushedCfg.extra.mode, 'active');
+    const sentTelemetry = await wsClient.sendTelemetry('test_event', { n: 2 });
+    assert.strictEqual(sentTelemetry.sent, true);
+    assert.ok(wsSent.some((f) => f.type === 'telemetry' && f.event_type === 'test_event'));
+
+    wsClient.disconnect();
     console.log('PASS: agent-bus-client.test.js');
   } finally {
     globalThis.fetch = origFetch;
