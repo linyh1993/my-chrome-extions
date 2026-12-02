@@ -11,11 +11,14 @@
   "permissions": [
     "storage",
     "sidePanel",
-    "tabs"
+    "tabs",
+    "alarms"
   ],
   "host_permissions": [
     "https://x.com/*",
-    "https://twitter.com/*"
+    "https://twitter.com/*",
+    "http://127.0.0.1:9090/*",
+    "http://localhost:9090/*"
   ],
   "action": {
     "default_popup": "ui/popup/popup.html",

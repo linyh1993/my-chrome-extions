@@ -8,9 +8,10 @@
  * concurrency lock lives in chrome.storage.session.
  */
 
-importScripts('../shared/markdown-converter.js');
+importScripts('../shared/markdown-converter.js', '../shared/agent-bus-client.js');
 
 const Converter = globalThis.FeishuMarkdownConverter;
+const AgentBus = globalThis.AgentBusClient;
 const ALARM_NAME = 'feishu-relay-poll';
 const LOCK_STALE_MS = 240000; // 4 minutes
 
@@ -288,30 +289,39 @@ async function reportJobProgress(baseUrl, jobId, percent, detail) {
   }
 }
 
-async function executeRelayJob(baseUrl, job) {
+async function extractAndConvertFeishuUrl(params, reportProgress) {
   let tabId = null;
   let createdTab = false;
+  const targetUrl = String((params && params.url) || '').trim();
 
   try {
-    await reportJobProgress(baseUrl, job.job_id, 10, '正在打开或定位飞书文档标签页...');
-    const tabInfo = await findOrOpenFeishuTab(job.url);
-    tabId = tabInfo.tabId;
-    createdTab = tabInfo.created;
+    if (targetUrl) {
+      await reportProgress(10, '正在打开或定位飞书文档标签页...');
+      const tabInfo = await findOrOpenFeishuTab(targetUrl);
+      tabId = tabInfo.tabId;
+      createdTab = tabInfo.created;
+      await waitForFeishuDocReady(tabId, 35000);
+    } else {
+      const [activeTab] = await chrome.tabs.query({ active: true, currentWindow: true });
+      if (!activeTab || !activeTab.id) {
+        throw new Error('未提供 url 且当前无活跃飞书标签页');
+      }
+      tabId = activeTab.id;
+      await ensureTabScriptsInjected(tabId);
+    }
 
-    await waitForFeishuDocReady(tabId, 35000);
-    await reportJobProgress(baseUrl, job.job_id, 22, '正在自动滚动并提取文档块树...');
-
+    await reportProgress(22, '正在自动滚动并提取文档块树...');
     const extractRes = await chrome.tabs.sendMessage(tabId, {
       type: 'EXTRACT_DOC',
-      options: { autoScroll: job.auto_scroll !== false }
+      options: { autoScroll: params.auto_scroll !== false }
     });
     if (!extractRes || !extractRes.ok || !extractRes.doc) {
       throw new Error((extractRes && extractRes.error) || '提取飞书文档失败');
     }
 
     const doc = extractRes.doc;
-    const includeImages = job.include_images !== false;
-    const includeFrontmatter = job.include_frontmatter !== false;
+    const includeImages = params.include_images !== false;
+    const includeFrontmatter = params.include_frontmatter !== false;
 
     const initial = Converter.convertDocToMarkdown(doc, {
       includeFrontmatter,
@@ -329,13 +339,11 @@ async function executeRelayJob(baseUrl, job) {
         const item = initial.media[i];
         const pct = 30 + Math.round(((i + 1) / total) * 55);
         if (i === 0 || i === total - 1 || (i + 1) % 5 === 0) {
-          await reportJobProgress(baseUrl, job.job_id, pct, `正在下载图片/画板 (${i + 1}/${total})...`);
+          await reportProgress(pct, `正在下载图片/画板 (${i + 1}/${total})...`);
         }
 
         let mediaData = null;
-        if (item.dataUrl) {
-          mediaData = parseDataUrl(item.dataUrl);
-        }
+        if (item.dataUrl) mediaData = parseDataUrl(item.dataUrl);
 
         if (!mediaData) {
           const candidates = [item.originSrc, item.src].filter(Boolean);
@@ -385,23 +393,42 @@ async function executeRelayJob(baseUrl, job) {
       embedMode: includeImages ? 'assets' : 'url'
     });
 
+    return {
+      title: finalResult.title,
+      source_url: doc.url || targetUrl,
+      markdown: finalResult.markdown,
+      assets,
+      stats: finalResult.stats,
+      images_total: initial.media.length,
+      images_downloaded: downloaded,
+      images_failed: failed,
+      engine: doc.engine || 'pagemain'
+    };
+  } finally {
+    if (createdTab && params.close_tab_after && tabId !== null) {
+      try {
+        await chrome.tabs.remove(tabId);
+      } catch (_) {
+        // tab already closed
+      }
+    }
+  }
+}
+
+async function executeRelayJob(baseUrl, job) {
+  try {
+    const exported = await extractAndConvertFeishuUrl(job, (pct, detail) =>
+      reportJobProgress(baseUrl, job.job_id, pct, detail)
+    );
     await reportJobProgress(baseUrl, job.job_id, 92, '正在回传 Markdown 与图片至本地中继落盘...');
     await relayJson(
       baseUrl,
       `/api/v1/feishu/jobs/${encodeURIComponent(job.job_id)}/complete`,
       'POST',
       {
-        title: finalResult.title,
-        source_url: doc.url || job.url,
-        markdown: finalResult.markdown,
+        ...exported,
         output_dir: job.output_dir,
-        create_subfolder: job.create_subfolder !== false,
-        assets,
-        stats: finalResult.stats,
-        images_total: initial.media.length,
-        images_downloaded: downloaded,
-        images_failed: failed,
-        engine: doc.engine || 'pagemain'
+        create_subfolder: job.create_subfolder !== false
       },
       60000
     );
@@ -418,16 +445,90 @@ async function executeRelayJob(baseUrl, job) {
     } catch (_) {
       // ignore fail reporting error if relay server went down
     }
-  } finally {
-    if (createdTab && job.close_tab_after && tabId !== null) {
-      try {
-        await chrome.tabs.remove(tabId);
-      } catch (_) {
-        // tab already closed
+  }
+}
+
+// ---- Unified Extension Command Bus Registration ----
+
+const feishuBus = AgentBus.createAgentBusClient({
+  extensionId: 'feishu-doc-exporter',
+  name: '飞书文档导出助手 (Feishu Doc Exporter)',
+  getBaseUrl: async () => (await getSettings()).relayBaseUrl,
+  isEnabled: async () => (await getSettings()).relayEnabled !== false,
+  commands: {
+    'feishu.export': {
+      description: '打开或复用飞书/Lark文档页，自动滚动加载并导出 Markdown + 本地图片到指定目录',
+      paramsSchema: {
+        url: 'string? (省略时导出当前活跃飞书页)',
+        output_dir: 'string? (默认 D:\\feishu-doc\\exports)',
+        create_subfolder: 'boolean? (默认 true)',
+        include_images: 'boolean? (默认 true)',
+        include_frontmatter: 'boolean? (默认 true)',
+        auto_scroll: 'boolean? (默认 true)',
+        close_tab_after: 'boolean? (默认 false)'
+      },
+      handler: async (params, ctx) => {
+        const settings = await getSettings();
+        const exported = await extractAndConvertFeishuUrl(params, ctx.reportProgress);
+        const outputDir = String(params.output_dir || settings.relayOutputDir || DEFAULT_SETTINGS.relayOutputDir);
+        const createSubfolder = params.create_subfolder !== false;
+        const safeName = sanitizeDownloadPath(exported.title).replace(/\//g, '_') || 'feishu-doc';
+        const artifacts = [
+          { path: `${safeName}.md`, content_utf8: exported.markdown },
+          ...exported.assets.map((a) => ({ path: a.path, base64: a.base64 }))
+        ];
+        return {
+          __busEnvelope: true,
+          outputDir,
+          subfolder: createSubfolder ? safeName : undefined,
+          artifacts,
+          result: {
+            title: exported.title,
+            source_url: exported.source_url,
+            stats: exported.stats,
+            images_total: exported.images_total,
+            images_downloaded: exported.images_downloaded,
+            images_failed: exported.images_failed,
+            engine: exported.engine
+          }
+        };
+      }
+    },
+    'feishu.inspect': {
+      description: '探测指定或当前飞书文档页标题、块数、图片数与引擎状态',
+      paramsSchema: { url: 'string? (省略时检测当前活跃飞书页)' },
+      handler: async (params) => {
+        let tabId = null;
+        if (params.url) {
+          const tabInfo = await findOrOpenFeishuTab(params.url);
+          tabId = tabInfo.tabId;
+          return await waitForFeishuDocReady(tabId, 20000);
+        }
+        const [activeTab] = await chrome.tabs.query({ active: true, currentWindow: true });
+        if (!activeTab || !activeTab.id) throw new Error('未找到活跃标签页');
+        const res = await ensureTabScriptsInjected(activeTab.id);
+        return res && res.info ? res.info : res;
+      }
+    },
+    'feishu.list_tabs': {
+      description: '列出当前 Chrome 中所有已打开的飞书 / Lark 标签页',
+      paramsSchema: {},
+      handler: async () => {
+        const tabs = await chrome.tabs.query({
+          url: ['https://*.feishu.cn/*', 'https://*.larkoffice.com/*', 'https://*.larksuite.com/*']
+        });
+        return tabs.map((t) => ({
+          tabId: t.id,
+          title: t.title || '',
+          url: t.url || '',
+          active: Boolean(t.active)
+        }));
       }
     }
   }
-}
+});
+
+feishuBus.start();
 
 async function pollRelayQueueOnce() {
   const settings = await getSettings();
@@ -594,8 +695,14 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
   if (request.type === 'RELAY_POLL_NOW') {
     (async () => {
       try {
-        const result = await pollRelayQueueOnce();
-        sendResponse(result);
+        const [legacyRes, busRes] = await Promise.all([
+          pollRelayQueueOnce(),
+          feishuBus.pollOnce()
+        ]);
+        sendResponse({
+          ok: true,
+          processed: (legacyRes.processed || 0) + (busRes.processed || 0)
+        });
       } catch (err) {
         sendResponse({ ok: false, error: err && err.message ? err.message : String(err) });
       }

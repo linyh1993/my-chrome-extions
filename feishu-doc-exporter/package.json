@@ -3,7 +3,7 @@
   "version": "1.2.0",
   "description": "Chrome MV3 extension to export Feishu / Lark docs and wiki pages directly to a default local folder (unpacked Markdown + images) or ZIP.",
   "scripts": {
-    "test": "node tests/zip-builder.test.js && node tests/converter.test.js && node tests/fs-store.test.js"
+    "test": "node tests/zip-builder.test.js && node tests/converter.test.js && node tests/fs-store.test.js && node tests/agent-bus-client.test.js"
   },
   "keywords": [
     "chrome-extension",

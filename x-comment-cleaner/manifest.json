@@ -9,11 +9,15 @@
     "128": "icons/icon128.png"
   },
   "permissions": [
-    "storage"
+    "storage",
+    "tabs",
+    "alarms"
   ],
   "host_permissions": [
     "https://x.com/*",
-    "https://twitter.com/*"
+    "https://twitter.com/*",
+    "http://127.0.0.1:9090/*",
+    "http://localhost:9090/*"
   ],
   "action": {
     "default_popup": "popup/popup.html",

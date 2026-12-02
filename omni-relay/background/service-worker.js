@@ -7,6 +7,7 @@ import { SITES, matchSiteByUrl, getAllSiteUrlPatterns } from '../core/sites.js';
 import { getSettings, getMetrics, saveSettings, resetMetrics } from '../core/storage.js';
 import { CdpEngine } from '../core/cdp-engine.js';
 import { createEnvelope, sendEnvelope, ping } from '../core/relay-client.js';
+import { createAgentBusClient } from '../core/agent-bus-client.js';
 
 const cdp = new CdpEngine();
 
@@ -60,11 +61,32 @@ chrome.debugger.onEvent.addListener((source, method, params) => {
   }
 });
 
-chrome.debugger.onDetach.addListener((source) => {
+chrome.debugger.onDetach.addListener((source, reason) => {
   if (source.tabId) {
+    console.warn(`[OmniRelay] Debugger detached from tab ${source.tabId}, reason: ${reason}`);
     cdp.detach(source.tabId);
+    // 自愈看门狗：如果标签页仍在采集站点上，1.5 秒后自动重新挂载
+    setTimeout(() => {
+      ensureTabAttached(source.tabId);
+    }, 1500);
   }
 });
+
+// 周期性健康巡检（看门狗），使用 chrome.alarms 确保 Service Worker 挂起后按期唤醒保持挂载
+try {
+  chrome.alarms.create('omni_watchdog', { periodInMinutes: 0.25 });
+  chrome.alarms.onAlarm.addListener((alarm) => {
+    if (alarm.name === 'omni_watchdog') {
+      scanAndSyncTabs();
+    }
+  });
+} catch (e) {
+  console.debug('[OmniRelay] alarms setup notice:', e);
+}
+
+setInterval(() => {
+  scanAndSyncTabs();
+}, 15000);
 
 // 3. Tab 路由与激活监听
 chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
@@ -193,3 +215,113 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       return false;
   }
 });
+
+// 6. 统一 Agent 指令总线接入
+const omniSleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+const omniBus = createAgentBusClient({
+  extensionId: 'omni-relay',
+  name: 'Omni Relay 多平台抓包中继器',
+  getBaseUrl: async () => (await getSettings()).endpointUrl || 'http://127.0.0.1:9090',
+  commands: {
+    'relay.status': {
+      description: '查看 Omni Relay 配置、已挂载 CDP 抓包的标签页与采集指标',
+      paramsSchema: {},
+      handler: async () => {
+        const [config, metrics, tabs] = await Promise.all([
+          getSettings(),
+          getMetrics(),
+          chrome.tabs.query({ url: getAllSiteUrlPatterns() })
+        ]);
+        return {
+          config,
+          metrics,
+          attachedTabIds: [...cdp.attachedTabs],
+          matchingTabs: tabs.map((t) => ({
+            tabId: t.id,
+            title: t.title || '',
+            url: t.url || '',
+            attached: Boolean(t.id && cdp.isAttached(t.id))
+          }))
+        };
+      }
+    },
+    'relay.set_enabled': {
+      description: '启用或停用 Omni Relay 全局或指定站点采集开关',
+      paramsSchema: { enabled: 'boolean?', site_id: 'string?', network: 'boolean?', dom: 'boolean?' },
+      handler: async (params) => {
+        const current = await getSettings();
+        const next = { ...current, sites: { ...(current.sites || {}) } };
+        if (typeof params.enabled === 'boolean' && !params.site_id) {
+          next.enabled = params.enabled;
+        }
+        if (params.site_id) {
+          const prevSite = next.sites[params.site_id] || { enabled: true, network: true, dom: true };
+          next.sites[params.site_id] = {
+            ...prevSite,
+            ...(typeof params.enabled === 'boolean' ? { enabled: params.enabled } : {}),
+            ...(typeof params.network === 'boolean' ? { network: params.network } : {}),
+            ...(typeof params.dom === 'boolean' ? { dom: params.dom } : {})
+          };
+        }
+        const saved = await saveSettings(next);
+        return { ok: true, config: saved };
+      }
+    },
+    'relay.attach_tabs': {
+      description: '立即扫描所有已打开的 X / Reddit 标签页并挂载 CDP 流量抓包',
+      paramsSchema: {},
+      handler: async () => {
+        const tabs = await chrome.tabs.query({ url: getAllSiteUrlPatterns() });
+        for (const tab of tabs) {
+          if (tab.id) await ensureTabAttached(tab.id);
+        }
+        return { scanned: tabs.length, attachedTabIds: [...cdp.attachedTabs] };
+      }
+    },
+    'relay.open_and_capture': {
+      description: '打开指定 X / Reddit 页面，挂载 CDP 流量抓包并等待流量中继到 omni-relay-server',
+      paramsSchema: {
+        url: 'string (X 或 Reddit URL)',
+        wait_ms: 'number? (等待抓包毫秒数，默认 6000)',
+        close_tab_after: 'boolean? (默认 false)'
+      },
+      handler: async (params, ctx) => {
+        const url = String(params.url || '').trim();
+        if (!url || !matchSiteByUrl(url)) {
+          throw new Error('URL 不在 Omni Relay 支持的站点列表中 (X / Reddit)');
+        }
+        await ctx.reportProgress(15, `正在打开并挂载 CDP 抓包: ${url}`);
+        const tab = await chrome.tabs.create({ url, active: false });
+        try {
+          await ensureTabAttached(tab.id);
+          const waitMs = Math.max(1500, Math.min(30000, Number(params.wait_ms) || 6000));
+          await ctx.reportProgress(50, `正在持续捕获页面网络流量 (${waitMs}ms)...`);
+          await omniSleep(waitMs);
+          return {
+            tabId: tab.id,
+            url,
+            attached: cdp.isAttached(tab.id),
+            metrics: await getMetrics()
+          };
+        } finally {
+          if (params.close_tab_after) {
+            try {
+              cdp.detach(tab.id);
+              await chrome.tabs.remove(tab.id);
+            } catch (_) {
+              // ignore
+            }
+          }
+        }
+      }
+    },
+    'relay.reset_metrics': {
+      description: '重置 Omni Relay 采集指标计数器',
+      paramsSchema: {},
+      handler: async () => ({ metrics: await resetMetrics() })
+    }
+  }
+});
+
+omniBus.start();
