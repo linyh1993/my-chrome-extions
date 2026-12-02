@@ -3,18 +3,21 @@
  */
 
 const FEISHU_HOST_RE = /^https:\/\/([^/]+\.)?(feishu\.cn|larkoffice\.com|larksuite\.com)\//i;
+const FsStore = globalThis.FeishuFsStore;
 
 const els = {
   engineBadge: document.getElementById('engine-badge'),
   docTitle: document.getElementById('doc-title'),
   docMeta: document.getElementById('doc-meta'),
+  dirTargetText: document.getElementById('dir-target-text'),
+  btnOpenOptions: document.getElementById('btn-open-options'),
   optAutoScroll: document.getElementById('opt-auto-scroll'),
   optIncludeImages: document.getElementById('opt-include-images'),
   optFrontmatter: document.getElementById('opt-frontmatter'),
   optFloatingBtn: document.getElementById('opt-floating-btn'),
+  btnExportDir: document.getElementById('btn-export-dir'),
   btnExportZip: document.getElementById('btn-export-zip'),
   btnExportMdEmbed: document.getElementById('btn-export-md-embed'),
-  btnExportMd: document.getElementById('btn-export-md'),
   btnCopyMd: document.getElementById('btn-copy-md'),
   btnExportJson: document.getElementById('btn-export-json'),
   progressBox: document.getElementById('progress-box'),
@@ -24,14 +27,17 @@ const els = {
 };
 
 const actionButtons = [
+  els.btnExportDir,
   els.btnExportZip,
   els.btnExportMdEmbed,
-  els.btnExportMd,
   els.btnCopyMd,
   els.btnExportJson
 ];
 
 let currentTabId = null;
+let currentSettings = {};
+let savedDirHandle = null;
+let savedDirPerm = 'denied';
 
 function setButtonsEnabled(enabled) {
   for (const btn of actionButtons) {
@@ -68,10 +74,24 @@ function getSelectedOptions() {
   };
 }
 
-async function loadSettings() {
+function renderDirBar() {
+  const subdir = FsStore.sanitizeSubdir(currentSettings.downloadSubdir, 'feishu-exports');
+  if (savedDirHandle) {
+    if (savedDirPerm === 'granted') {
+      els.dirTargetText.textContent = `📂 ${savedDirHandle.name}/（已授权 · 直写免解压）`;
+    } else {
+      els.dirTargetText.textContent = `📂 ${savedDirHandle.name}/（导出时一键授权）`;
+    }
+  } else {
+    els.dirTargetText.textContent = `⬇️ 下载/${subdir}/（免弹窗免解压）`;
+  }
+}
+
+async function loadSettingsAndDir() {
   try {
     const res = await chrome.runtime.sendMessage({ type: 'GET_SETTINGS' });
     if (res && res.ok && res.settings) {
+      currentSettings = res.settings;
       els.optAutoScroll.checked = res.settings.autoScroll !== false;
       els.optIncludeImages.checked = res.settings.includeImages !== false;
       els.optFrontmatter.checked = res.settings.includeFrontmatter !== false;
@@ -80,12 +100,24 @@ async function loadSettings() {
   } catch (err) {
     console.error('[Popup] loadSettings error:', err);
   }
+
+  try {
+    savedDirHandle = await FsStore.loadDirectoryHandle();
+    savedDirPerm = savedDirHandle ? await FsStore.getDirectoryPermission(savedDirHandle) : 'denied';
+  } catch (_) {
+    savedDirHandle = null;
+    savedDirPerm = 'denied';
+  }
+  renderDirBar();
 }
 
 async function saveSettings() {
   const settings = getSelectedOptions();
   try {
-    await chrome.runtime.sendMessage({ type: 'SAVE_SETTINGS', settings });
+    const res = await chrome.runtime.sendMessage({ type: 'SAVE_SETTINGS', settings });
+    if (res && res.ok && res.settings) {
+      currentSettings = res.settings;
+    }
     if (currentTabId !== null) {
       await chrome.tabs.sendMessage(currentTabId, {
         type: 'TOGGLE_FLOATING_BUTTON',
@@ -94,29 +126,6 @@ async function saveSettings() {
     }
   } catch (_) {
     // ignore if tab has no content script
-  }
-}
-
-async function ensureInjected(tabId) {
-  try {
-    const probe = await chrome.tabs.sendMessage(tabId, { type: 'INSPECT_DOC' });
-    return probe;
-  } catch (_) {
-    // Tab was already open before extension load — inject on demand without forcing page reload!
-    await chrome.scripting.executeScript({
-      target: { tabId },
-      files: ['content/page-bridge.js'],
-      world: 'MAIN'
-    });
-    await chrome.scripting.insertCSS({
-      target: { tabId },
-      files: ['content/floating-ui.css']
-    });
-    await chrome.scripting.executeScript({
-      target: { tabId },
-      files: ['shared/zip-builder.js', 'shared/markdown-converter.js', 'content/content.js']
-    });
-    return await chrome.tabs.sendMessage(tabId, { type: 'INSPECT_DOC' });
   }
 }
 
@@ -143,7 +152,7 @@ async function inspectActiveTab() {
     }
 
     currentTabId = tab.id;
-    const res = await ensureInjected(tab.id);
+    const res = await FsStore.ensureTabInjected(tab.id);
     if (!res || !res.ok || !res.info || !res.info.supported) {
       els.docTitle.textContent = tab.title || '飞书页面';
       els.docMeta.textContent = '未检测到已渲染的文档块，请等待页面加载完成或刷新重试。';
@@ -173,6 +182,49 @@ async function inspectActiveTab() {
   }
 }
 
+async function triggerDirectDirectoryExport() {
+  if (currentTabId === null) return;
+
+  // If a custom folder is bound but permission is not granted in this session yet,
+  // open the full options runner tab so the OS permission prompt doesn't close the popup!
+  if (savedDirHandle && savedDirPerm !== 'granted') {
+    await chrome.runtime.sendMessage({
+      type: 'OPEN_EXPORT_RUNNER',
+      tabId: currentTabId
+    });
+    window.close();
+    return;
+  }
+
+  clearStatus();
+  setButtonsEnabled(false);
+  showProgress(6, '正在启动免解压直存导出...');
+
+  try {
+    const opts = getSelectedOptions();
+    const res = await FsStore.runDirectExport(currentTabId, {
+      dirHandle: savedDirHandle && savedDirPerm === 'granted' ? savedDirHandle : null,
+      autoScroll: opts.autoScroll,
+      includeImages: opts.includeImages,
+      includeFrontmatter: opts.includeFrontmatter,
+      createSubfolder: currentSettings.createSubfolder !== false,
+      downloadSubdir: currentSettings.downloadSubdir || 'feishu-exports',
+      onProgress: (pct, text) => showProgress(pct, text)
+    });
+
+    hideProgress();
+    const imgInfo = res.imagesTotal > 0
+      ? `（图片 ${res.imagesDownloaded}/${res.imagesTotal}${res.imagesFailed > 0 ? `，${res.imagesFailed} 失败` : ''}）`
+      : '';
+    showStatus(`✅ 已直接保存到：${res.savedPath}${imgInfo}`, 'success');
+  } catch (err) {
+    hideProgress();
+    showStatus(`导出失败：${err && err.message ? err.message : String(err)}`, 'error');
+  } finally {
+    setButtonsEnabled(true);
+  }
+}
+
 async function triggerExport(mode) {
   if (currentTabId === null) return;
   clearStatus();
@@ -187,7 +239,8 @@ async function triggerExport(mode) {
         mode,
         autoScroll: opts.autoScroll,
         includeImages: opts.includeImages,
-        includeFrontmatter: opts.includeFrontmatter
+        includeFrontmatter: opts.includeFrontmatter,
+        downloadSubdir: currentSettings.downloadSubdir || 'feishu-exports'
       }
     });
 
@@ -217,18 +270,22 @@ chrome.runtime.onMessage.addListener((msg) => {
   }
 });
 
+els.btnOpenOptions.addEventListener('click', () => {
+  chrome.runtime.openOptionsPage();
+});
+
 els.optAutoScroll.addEventListener('change', saveSettings);
 els.optIncludeImages.addEventListener('change', saveSettings);
 els.optFrontmatter.addEventListener('change', saveSettings);
 els.optFloatingBtn.addEventListener('change', saveSettings);
 
+els.btnExportDir.addEventListener('click', triggerDirectDirectoryExport);
 els.btnExportZip.addEventListener('click', () => triggerExport('zip'));
 els.btnExportMdEmbed.addEventListener('click', () => triggerExport('markdown-embed'));
-els.btnExportMd.addEventListener('click', () => triggerExport('markdown'));
 els.btnCopyMd.addEventListener('click', () => triggerExport('copy'));
 els.btnExportJson.addEventListener('click', () => triggerExport('json'));
 
 (async () => {
-  await loadSettings();
+  await loadSettingsAndDir();
   await inspectActiveTab();
 })();

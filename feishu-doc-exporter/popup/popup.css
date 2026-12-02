@@ -103,6 +103,52 @@ body {
   color: #646a73;
 }
 
+.dir-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  background: #f8faff;
+  border-color: #d6e3ff;
+}
+
+.dir-bar-info {
+  min-width: 0;
+  flex: 1;
+}
+
+.dir-bar-label {
+  display: block;
+  font-size: 11px;
+  color: #646a73;
+}
+
+.dir-bar-value {
+  font-size: 12px;
+  font-weight: 600;
+  color: #1f55d6;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.btn-link {
+  appearance: none;
+  border: 1px solid #c5d6ff;
+  background: #ffffff;
+  color: #1f55d6;
+  font-size: 11.5px;
+  font-weight: 600;
+  padding: 5px 8px;
+  border-radius: 7px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.btn-link:hover {
+  background: #edf3ff;
+}
+
 .options-card {
   display: flex;
   flex-direction: column;

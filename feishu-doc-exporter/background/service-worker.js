@@ -1,6 +1,7 @@
 /**
  * Feishu Doc Exporter - Manifest V3 Service Worker
- * Handles authenticated cross-origin media fetching and persistent settings.
+ * Handles authenticated cross-origin media fetching, silent default-path downloads,
+ * export runner tab orchestration, and persistent settings.
  * Stateless across SW restarts (all settings persisted in chrome.storage.local).
  */
 
@@ -8,24 +9,33 @@ const DEFAULT_SETTINGS = {
   autoScroll: true,
   includeImages: true,
   includeFrontmatter: true,
-  showFloatingButton: true
+  showFloatingButton: true,
+  createSubfolder: true,
+  downloadSubdir: 'feishu-exports',
+  exportDirName: ''
 };
+
+function sanitizeDownloadPath(rawPath) {
+  const parts = String(rawPath || '')
+    .replace(/\\/g, '/')
+    .split('/')
+    .map((seg) => seg.trim())
+    .filter((seg) => seg && seg !== '.' && seg !== '..')
+    .map((seg) => seg.replace(/[<>:"/\\|?*\x00-\x1f]/g, '_'));
+  return parts.join('/') || 'feishu-exports/feishu-doc.md';
+}
 
 function detectMimeFromBytes(bytes, headerMime) {
   if (bytes && bytes.length >= 12) {
-    // PNG: 89 50 4E 47
     if (bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47) {
       return 'image/png';
     }
-    // JPEG: FF D8 FF
     if (bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) {
       return 'image/jpeg';
     }
-    // GIF: 47 49 46 38
     if (bytes[0] === 0x47 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x38) {
       return 'image/gif';
     }
-    // WEBP: RIFF....WEBP
     if (
       bytes[0] === 0x52 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x46 &&
       bytes[8] === 0x57 && bytes[9] === 0x45 && bytes[10] === 0x42 && bytes[11] === 0x50
@@ -87,6 +97,23 @@ async function fetchBinaryWithFallback(url) {
   };
 }
 
+async function downloadSilently(url, filename) {
+  const cleanFilename = sanitizeDownloadPath(filename);
+  const downloadId = await chrome.downloads.download({
+    url,
+    filename: cleanFilename,
+    saveAs: false,
+    conflictAction: 'overwrite'
+  });
+  return { ok: true, downloadId, filename: cleanFilename };
+}
+
+async function openExportRunnerTab(targetTabId) {
+  const runnerUrl = chrome.runtime.getURL(`options/options.html?runTabId=${encodeURIComponent(String(targetTabId))}`);
+  const tab = await chrome.tabs.create({ url: runnerUrl, active: true });
+  return { ok: true, tabId: tab.id };
+}
+
 chrome.runtime.onInstalled.addListener(async () => {
   try {
     const stored = await chrome.storage.local.get(Object.keys(DEFAULT_SETTINGS));
@@ -123,9 +150,13 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
     (async () => {
       try {
         const patch = {};
+        const incoming = request.settings || {};
         for (const key of Object.keys(DEFAULT_SETTINGS)) {
-          if (request.settings && request.settings[key] !== undefined) {
-            patch[key] = Boolean(request.settings[key]);
+          if (incoming[key] === undefined) continue;
+          if (typeof DEFAULT_SETTINGS[key] === 'boolean') {
+            patch[key] = Boolean(incoming[key]);
+          } else {
+            patch[key] = String(incoming[key]);
           }
         }
         await chrome.storage.local.set(patch);
@@ -142,6 +173,34 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
     (async () => {
       try {
         const result = await fetchBinaryWithFallback(request.url);
+        sendResponse(result);
+      } catch (err) {
+        sendResponse({ ok: false, error: err && err.message ? err.message : String(err) });
+      }
+    })();
+    return true;
+  }
+
+  if (request.type === 'DOWNLOAD_FILE_DATA') {
+    (async () => {
+      try {
+        const url = request.dataUrl || request.url;
+        if (!url) throw new Error('Missing download data URL');
+        const result = await downloadSilently(url, request.filename);
+        sendResponse(result);
+      } catch (err) {
+        sendResponse({ ok: false, error: err && err.message ? err.message : String(err) });
+      }
+    })();
+    return true;
+  }
+
+  if (request.type === 'OPEN_EXPORT_RUNNER') {
+    (async () => {
+      try {
+        const tabId = request.tabId || (sender && sender.tab && sender.tab.id);
+        if (!tabId) throw new Error('Missing source tabId');
+        const result = await openExportRunnerTab(tabId);
         sendResponse(result);
       } catch (err) {
         sendResponse({ ok: false, error: err && err.message ? err.message : String(err) });

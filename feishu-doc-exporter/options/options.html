@@ -1,0 +1,103 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>飞书文档导出助手 - 默认目录与设置</title>
+  <link rel="stylesheet" href="options.css">
+</head>
+<body>
+  <main class="page">
+    <header class="header">
+      <div class="brand">
+        <span class="brand-badge">MD</span>
+        <div>
+          <h1>飞书文档导出助手 · 默认目录与设置</h1>
+          <p class="subtitle">绑定一次本地目录（如 <code>D:\feishu-doc\exports</code>），之后一键直存 Markdown + 本地图片，免弹窗、免手动解压</p>
+        </div>
+      </div>
+    </header>
+
+    <section id="runner-card" class="card runner-card hidden">
+      <div class="runner-head">
+        <div>
+          <div class="section-label">快捷直存任务</div>
+          <h2 id="runner-title" class="runner-title">正在读取源飞书标签页...</h2>
+        </div>
+        <button id="btn-back-tab" class="btn btn-ghost hidden">返回飞书页面</button>
+      </div>
+      <div id="runner-actions" class="runner-actions hidden">
+        <button id="btn-runner-auth" class="btn btn-primary"></button>
+        <button id="btn-runner-downloads" class="btn btn-secondary">⬇️ 暂不绑定，直接导出到 Chrome 下载子目录（免解压）</button>
+      </div>
+      <div id="runner-progress-box" class="progress-box hidden">
+        <div class="progress-track">
+          <div id="runner-progress-bar" class="progress-bar"></div>
+        </div>
+        <div id="runner-progress-text" class="progress-text">准备中...</div>
+      </div>
+      <div id="runner-status" class="status-msg hidden"></div>
+    </section>
+
+    <section class="card">
+      <div class="section-head">
+        <div>
+          <h2>1. 自定义本地导出目录（推荐 · 任意盘符直写免解压）</h2>
+          <p class="hint">基于浏览器 File System Access API，可直接写入任意本地文件夹（例如 <code>D:\feishu-doc\exports</code>），自动生成 <code>&lt;文档名&gt;/&lt;文档名&gt;.md</code> 与 <code>assets/</code> 图片目录。</p>
+        </div>
+        <span id="dir-perm-badge" class="badge badge-muted">未绑定</span>
+      </div>
+
+      <div class="dir-box">
+        <div id="dir-name-display" class="dir-name">尚未绑定本地目录</div>
+        <div class="dir-buttons">
+          <button id="btn-pick-dir" class="btn btn-primary">📂 选择默认导出目录</button>
+          <button id="btn-grant-dir" class="btn btn-secondary hidden">🔓 点击授权读写</button>
+          <button id="btn-clear-dir" class="btn btn-ghost hidden">清除绑定</button>
+        </div>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>2. Chrome 默认下载子目录（备选 · 零弹窗免授权）</h2>
+      <p class="hint">未绑定本地目录时（以及导出 ZIP / 单文件 MD 时），将静默保存到 Chrome 默认下载目录下的该子文件夹（<code>saveAs: false</code>，不再弹出保存路径窗口）。</p>
+      <div class="input-row">
+        <label for="input-download-subdir">默认子目录名：</label>
+        <input type="text" id="input-download-subdir" value="feishu-exports" placeholder="例如 feishu-exports">
+        <button id="btn-save-subdir" class="btn btn-secondary">保存路径</button>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>3. 导出偏好</h2>
+      <div class="options-list">
+        <label class="option-row">
+          <input type="checkbox" id="opt-create-subfolder" checked>
+          <span>按文档标题自动创建独立子目录（<code>&lt;目录&gt;/&lt;文档名&gt;/&lt;文档名&gt;.md</code> + <code>assets/</code>）</span>
+        </label>
+        <label class="option-row">
+          <input type="checkbox" id="opt-auto-scroll" checked>
+          <span>自动滚动加载完整长文档（推荐）</span>
+        </label>
+        <label class="option-row">
+          <input type="checkbox" id="opt-include-images" checked>
+          <span>下载图片 / 画板并本地化引用</span>
+        </label>
+        <label class="option-row">
+          <input type="checkbox" id="opt-frontmatter" checked>
+          <span>写入 Frontmatter 元数据（标题、来源链接、导出时间）</span>
+        </label>
+        <label class="option-row">
+          <input type="checkbox" id="opt-floating-btn" checked>
+          <span>在飞书页面右下角显示快捷导出浮钮</span>
+        </label>
+      </div>
+      <div id="settings-toast" class="status-msg hidden"></div>
+    </section>
+  </main>
+
+  <script src="../shared/markdown-converter.js"></script>
+  <script src="../shared/fs-store.js"></script>
+  <script src="options.js"></script>
+</body>
+</html>

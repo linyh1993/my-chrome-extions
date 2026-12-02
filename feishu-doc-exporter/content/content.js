@@ -157,6 +157,40 @@
     return null;
   }
 
+  function sanitizeSubdir(raw) {
+    const parts = String(raw || '')
+      .replace(/\\/g, '/')
+      .split('/')
+      .map((s) => s.trim())
+      .filter((s) => s && s !== '.' && s !== '..')
+      .map((s) => ZipBuilder.sanitizeFilename(s, ''));
+    return parts.filter(Boolean).join('/') || 'feishu-exports';
+  }
+
+  async function saveBlobToDefaultDownload(blob, filename, downloadSubdir) {
+    const subdir = sanitizeSubdir(downloadSubdir);
+    // Use chrome.downloads (saveAs: false) for files <= 25MB to bypass Save As dialogs & save into default subdir
+    if (blob.size <= 25 * 1024 * 1024) {
+      try {
+        const buf = await blob.arrayBuffer();
+        const b64 = bytesToBase64(new Uint8Array(buf));
+        const mime = blob.type || 'application/octet-stream';
+        const res = await chrome.runtime.sendMessage({
+          type: 'DOWNLOAD_FILE_DATA',
+          dataUrl: `data:${mime};base64,${b64}`,
+          filename: `${subdir}/${filename}`
+        });
+        if (res && res.ok) {
+          return res.filename;
+        }
+      } catch (_) {
+        // fall through to blob link download
+      }
+    }
+    triggerBlobDownload(blob, filename);
+    return filename;
+  }
+
   function triggerBlobDownload(blob, filename) {
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
@@ -197,6 +231,7 @@
     const autoScroll = options.autoScroll !== false;
     const includeFrontmatter = options.includeFrontmatter !== false;
     const includeImages = options.includeImages !== false;
+    const downloadSubdir = options.downloadSubdir || 'feishu-exports';
 
     try {
       broadcastProgress('extracting', 5, '正在读取飞书文档结构...');
@@ -217,9 +252,9 @@
 
       if (mode === 'json') {
         const jsonBlob = new Blob([JSON.stringify(doc, null, 2)], { type: 'application/json;charset=utf-8' });
-        triggerBlobDownload(jsonBlob, `${safeBaseName}.json`);
-        updateToast(`已导出结构 JSON：${safeBaseName}.json`, 'success');
-        return { ok: true, mode, title: doc.title, filename: `${safeBaseName}.json` };
+        const saved = await saveBlobToDefaultDownload(jsonBlob, `${safeBaseName}.json`, downloadSubdir);
+        updateToast(`已导出结构 JSON：${saved}`, 'success');
+        return { ok: true, mode, title: doc.title, filename: saved };
       }
 
       // First pass to discover all images / whiteboards
@@ -292,18 +327,17 @@
         ];
         const zipBytes = ZipBuilder.buildZip(zipEntries);
         const zipBlob = new Blob([zipBytes], { type: 'application/zip' });
-        const filename = `${safeBaseName}.zip`;
-        triggerBlobDownload(zipBlob, filename);
+        const saved = await saveBlobToDefaultDownload(zipBlob, `${safeBaseName}.zip`, downloadSubdir);
 
         const imgSummary = initial.media.length > 0
           ? `，图片 ${downloadedCount}/${initial.media.length}${failedCount > 0 ? `（${failedCount} 失败）` : ''}`
           : '';
-        updateToast(`导出成功：${filename}${imgSummary}`, 'success');
+        updateToast(`导出成功：${saved}${imgSummary}`, 'success');
         return {
           ok: true,
           mode,
           title: finalResult.title,
-          filename,
+          filename: saved,
           stats: finalResult.stats,
           imagesTotal: initial.media.length,
           imagesDownloaded: downloadedCount,
@@ -314,14 +348,13 @@
 
       // Single .md download ('markdown' or 'markdown-embed')
       const mdBlob = new Blob([finalResult.markdown], { type: 'text/markdown;charset=utf-8' });
-      const filename = `${safeBaseName}.md`;
-      triggerBlobDownload(mdBlob, filename);
-      updateToast(`导出成功：${filename}`, 'success');
+      const saved = await saveBlobToDefaultDownload(mdBlob, `${safeBaseName}.md`, downloadSubdir);
+      updateToast(`导出成功：${saved}`, 'success');
       return {
         ok: true,
         mode,
         title: finalResult.title,
-        filename,
+        filename: saved,
         stats: finalResult.stats,
         imagesTotal: initial.media.length,
         imagesDownloaded: downloadedCount,
@@ -404,9 +437,9 @@
     menu.className = 'fde-fab-menu';
 
     const actions = [
+      { label: '📂 直接导出到目录（免解压）', mode: 'directory' },
       { label: '📦 导出 ZIP (MD + 图片)', mode: 'zip' },
       { label: '📄 导出单文件 MD (内嵌图)', mode: 'markdown-embed' },
-      { label: '📝 导出纯 Markdown', mode: 'markdown' },
       { label: '📋 复制 Markdown', mode: 'copy' }
     ];
 
@@ -418,13 +451,18 @@
       btn.addEventListener('click', async () => {
         root.classList.remove('fde-open');
         try {
+          if (act.mode === 'directory') {
+            await chrome.runtime.sendMessage({ type: 'OPEN_EXPORT_RUNNER' });
+            return;
+          }
           const settingsRes = await chrome.runtime.sendMessage({ type: 'GET_SETTINGS' });
           const s = (settingsRes && settingsRes.settings) || {};
           await runExport({
             mode: act.mode,
             autoScroll: s.autoScroll !== false,
             includeFrontmatter: s.includeFrontmatter !== false,
-            includeImages: s.includeImages !== false
+            includeImages: s.includeImages !== false,
+            downloadSubdir: s.downloadSubdir || 'feishu-exports'
           });
         } catch (err) {
           console.error('[Feishu Doc Exporter]', err);
@@ -463,6 +501,38 @@
         try {
           const info = await callPageBridge('INSPECT', {}, { timeoutMs: 8000 });
           sendResponse({ ok: true, info });
+        } catch (err) {
+          sendResponse({ ok: false, error: err && err.message ? err.message : String(err) });
+        }
+      })();
+      return true;
+    }
+
+    if (request.type === 'EXTRACT_DOC') {
+      (async () => {
+        try {
+          const autoScroll = !request.options || request.options.autoScroll !== false;
+          const doc = await callPageBridge(
+            'EXTRACT',
+            { autoScroll },
+            {
+              timeoutMs: 180000,
+              onProgress: (p) => broadcastProgress(p.phase || 'extracting', p.percent || 10, p.detail || '正在加载文档...')
+            }
+          );
+          sendResponse({ ok: true, doc });
+        } catch (err) {
+          sendResponse({ ok: false, error: err && err.message ? err.message : String(err) });
+        }
+      })();
+      return true;
+    }
+
+    if (request.type === 'FETCH_PAGE_MEDIA') {
+      (async () => {
+        try {
+          const res = await callPageBridge('FETCH_MEDIA', { url: request.url }, { timeoutMs: 15000 });
+          sendResponse(res || { ok: false });
         } catch (err) {
           sendResponse({ ok: false, error: err && err.message ? err.message : String(err) });
         }
