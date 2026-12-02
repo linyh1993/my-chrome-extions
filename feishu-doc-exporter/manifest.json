@@ -1,0 +1,66 @@
+{
+  "manifest_version": 3,
+  "name": "飞书文档导出助手 (Feishu Doc Exporter)",
+  "version": "1.0.0",
+  "minimum_chrome_version": "114",
+  "description": "一键将已打开的飞书/Lark 云文档与知识库页面导出为 Markdown + 本地图片 ZIP、单文件内嵌图 Markdown 或剪贴板，支持长文档自动滚动加载与公式/代码块/表格/画板转换。",
+  "icons": {
+    "16": "icons/icon16.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  },
+  "permissions": [
+    "storage",
+    "tabs",
+    "scripting"
+  ],
+  "host_permissions": [
+    "https://*.feishu.cn/*",
+    "https://*.feishucdn.com/*",
+    "https://*.larkoffice.com/*",
+    "https://*.larksuite.com/*",
+    "https://*.byteimg.com/*"
+  ],
+  "action": {
+    "default_popup": "popup/popup.html",
+    "default_title": "飞书文档导出助手",
+    "default_icon": {
+      "16": "icons/icon16.png",
+      "48": "icons/icon48.png",
+      "128": "icons/icon128.png"
+    }
+  },
+  "background": {
+    "service_worker": "background/service-worker.js"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "https://*.feishu.cn/*",
+        "https://*.larkoffice.com/*",
+        "https://*.larksuite.com/*"
+      ],
+      "js": [
+        "content/page-bridge.js"
+      ],
+      "world": "MAIN",
+      "run_at": "document_idle"
+    },
+    {
+      "matches": [
+        "https://*.feishu.cn/*",
+        "https://*.larkoffice.com/*",
+        "https://*.larksuite.com/*"
+      ],
+      "js": [
+        "shared/zip-builder.js",
+        "shared/markdown-converter.js",
+        "content/content.js"
+      ],
+      "css": [
+        "content/floating-ui.css"
+      ],
+      "run_at": "document_idle"
+    }
+  ]
+}

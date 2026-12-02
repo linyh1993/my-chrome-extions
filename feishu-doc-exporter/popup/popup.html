@@ -1,0 +1,80 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>飞书文档导出助手</title>
+  <link rel="stylesheet" href="popup.css">
+</head>
+<body>
+  <div class="container">
+    <header class="header">
+      <div class="brand">
+        <span class="brand-badge">MD</span>
+        <div>
+          <h1 class="title">飞书文档导出助手</h1>
+          <p class="subtitle">Feishu / Lark Wiki &amp; Docx → Markdown + 图片</p>
+        </div>
+      </div>
+      <span id="engine-badge" class="badge badge-muted">检测中</span>
+    </header>
+
+    <section class="card doc-card">
+      <div id="doc-title" class="doc-title">正在检测当前标签页...</div>
+      <div id="doc-meta" class="doc-meta">请打开飞书云文档或知识库页面</div>
+    </section>
+
+    <section class="card options-card">
+      <label class="option-row">
+        <input type="checkbox" id="opt-auto-scroll" checked>
+        <span>自动滚动加载完整长文档（推荐）</span>
+      </label>
+      <label class="option-row">
+        <input type="checkbox" id="opt-include-images" checked>
+        <span>下载图片 / 画板并本地化引用</span>
+      </label>
+      <label class="option-row">
+        <input type="checkbox" id="opt-frontmatter" checked>
+        <span>写入 Frontmatter（标题、来源链接、导出时间）</span>
+      </label>
+      <label class="option-row">
+        <input type="checkbox" id="opt-floating-btn" checked>
+        <span>在飞书页面右下角显示快捷导出浮钮</span>
+      </label>
+    </section>
+
+    <section class="actions">
+      <button id="btn-export-zip" class="btn btn-primary" disabled>
+        📦 导出 ZIP（Markdown + 本地图片）
+      </button>
+      <div class="btn-row">
+        <button id="btn-export-md-embed" class="btn btn-secondary" disabled>
+          📄 单文件 MD（内嵌图）
+        </button>
+        <button id="btn-export-md" class="btn btn-secondary" disabled>
+          📝 纯 Markdown
+        </button>
+      </div>
+      <div class="btn-row">
+        <button id="btn-copy-md" class="btn btn-ghost" disabled>
+          📋 复制 Markdown
+        </button>
+        <button id="btn-export-json" class="btn btn-ghost" disabled>
+          🧱 导出原始 JSON
+        </button>
+      </div>
+    </section>
+
+    <section id="progress-box" class="progress-box hidden">
+      <div class="progress-track">
+        <div id="progress-bar" class="progress-bar"></div>
+      </div>
+      <div id="progress-text" class="progress-text">准备中...</div>
+    </section>
+
+    <div id="status-msg" class="status-msg hidden"></div>
+  </div>
+
+  <script src="popup.js"></script>
+</body>
+</html>

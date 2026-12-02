@@ -1,0 +1,18 @@
+{
+  "name": "feishu-doc-exporter",
+  "version": "1.0.0",
+  "description": "Chrome MV3 extension to export Feishu / Lark docs and wiki pages to Markdown + local images ZIP.",
+  "scripts": {
+    "test": "node tests/zip-builder.test.js && node tests/converter.test.js"
+  },
+  "keywords": [
+    "chrome-extension",
+    "feishu",
+    "lark",
+    "markdown",
+    "exporter",
+    "manifest-v3"
+  ],
+  "author": "",
+  "license": "MIT"
+}
