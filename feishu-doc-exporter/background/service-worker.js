@@ -1,19 +1,14 @@
 /**
  * Feishu Doc Exporter - Manifest V3 Service Worker (v1.2.0)
  * 1. Authenticated cross-origin media fetcher & silent downloads
- * 2. Autonomous local-Agent relay worker polling omni-relay-server (/api/v1/feishu/jobs/claim)
- * 3. Direct-to-disk save bridge (/api/v1/feishu/save)
- *
- * Stateless across SW restarts: settings live in chrome.storage.local,
- * concurrency lock lives in chrome.storage.session.
+ * 2. Unified IoT-style AgentBusClient connection (WS + heartbeat + command.dispatch)
+ * 3. Direct-to-disk artifact bridge via generic /api/v1/extensions/artifacts
  */
 
 importScripts('../shared/markdown-converter.js', '../shared/agent-bus-client.js');
 
 const Converter = globalThis.FeishuMarkdownConverter;
 const AgentBus = globalThis.AgentBusClient;
-const ALARM_NAME = 'feishu-relay-poll';
-const LOCK_STALE_MS = 240000; // 4 minutes
 
 const DEFAULT_SETTINGS = {
   autoScroll: true,
@@ -30,11 +25,6 @@ const DEFAULT_SETTINGS = {
 
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
-function normalizeBaseUrl(raw) {
-  const cleaned = String(raw || '').trim().replace(/\/+$/, '');
-  return /^https?:\/\//i.test(cleaned) ? cleaned : DEFAULT_SETTINGS.relayBaseUrl;
 }
 
 function normalizeUrlForMatch(raw) {
@@ -123,18 +113,7 @@ async function saveSettingsPatch(incoming) {
     }
   }
   await chrome.storage.local.set(patch);
-  const merged = await getSettings();
-  await ensureRelayAlarm(merged.relayEnabled);
-  return merged;
-}
-
-async function ensureRelayAlarm(enabled) {
-  if (!chrome.alarms) return;
-  if (enabled) {
-    await chrome.alarms.create(ALARM_NAME, { periodInMinutes: 0.1 });
-  } else {
-    await chrome.alarms.clear(ALARM_NAME);
-  }
+  return await getSettings();
 }
 
 async function fetchBinaryWithFallback(url) {
@@ -189,9 +168,7 @@ async function openExportRunnerTab(targetTabId) {
   return { ok: true, tabId: tab.id };
 }
 
-// ---- Relay HTTP Helpers ----
-
-async function relayJson(baseUrl, path, method, body, timeoutMs = 15000) {
+async function busHttpJson(baseUrl, path, method, body, timeoutMs = 15000) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
@@ -200,10 +177,8 @@ async function relayJson(baseUrl, path, method, body, timeoutMs = 15000) {
       headers: { 'Content-Type': 'application/json' },
       signal: controller.signal
     };
-    if (body !== undefined) {
-      opts.body = JSON.stringify(body);
-    }
-    const res = await fetch(`${normalizeBaseUrl(baseUrl)}${path}`, opts);
+    if (body !== undefined) opts.body = JSON.stringify(body);
+    const res = await fetch(`${AgentBus.normalizeBaseUrl(baseUrl)}${path}`, opts);
     let json = null;
     try {
       json = await res.json();
@@ -273,20 +248,6 @@ async function waitForFeishuDocReady(tabId, timeoutMs = 35000) {
     await sleep(800);
   }
   throw new Error('等待飞书文档渲染超时（请确认页面可正常打开且已登录）');
-}
-
-async function reportJobProgress(baseUrl, jobId, percent, detail) {
-  try {
-    await relayJson(
-      baseUrl,
-      `/api/v1/feishu/jobs/${encodeURIComponent(jobId)}/progress`,
-      'POST',
-      { percent, detail },
-      5000
-    );
-  } catch (_) {
-    // non-fatal
-  }
 }
 
 async function extractAndConvertFeishuUrl(params, reportProgress) {
@@ -415,40 +376,7 @@ async function extractAndConvertFeishuUrl(params, reportProgress) {
   }
 }
 
-async function executeRelayJob(baseUrl, job) {
-  try {
-    const exported = await extractAndConvertFeishuUrl(job, (pct, detail) =>
-      reportJobProgress(baseUrl, job.job_id, pct, detail)
-    );
-    await reportJobProgress(baseUrl, job.job_id, 92, '正在回传 Markdown 与图片至本地中继落盘...');
-    await relayJson(
-      baseUrl,
-      `/api/v1/feishu/jobs/${encodeURIComponent(job.job_id)}/complete`,
-      'POST',
-      {
-        ...exported,
-        output_dir: job.output_dir,
-        create_subfolder: job.create_subfolder !== false
-      },
-      60000
-    );
-  } catch (err) {
-    const msg = err && err.message ? err.message : String(err);
-    try {
-      await relayJson(
-        baseUrl,
-        `/api/v1/feishu/jobs/${encodeURIComponent(job.job_id)}/fail`,
-        'POST',
-        { error: msg },
-        10000
-      );
-    } catch (_) {
-      // ignore fail reporting error if relay server went down
-    }
-  }
-}
-
-// ---- Unified Extension Command Bus Registration ----
+// ---- Unified IoT Extension Command Bus ----
 
 const feishuBus = AgentBus.createAgentBusClient({
   extensionId: 'feishu-doc-exporter',
@@ -497,11 +425,9 @@ const feishuBus = AgentBus.createAgentBusClient({
       description: '探测指定或当前飞书文档页标题、块数、图片数与引擎状态',
       paramsSchema: { url: 'string? (省略时检测当前活跃飞书页)' },
       handler: async (params) => {
-        let tabId = null;
         if (params.url) {
           const tabInfo = await findOrOpenFeishuTab(params.url);
-          tabId = tabInfo.tabId;
-          return await waitForFeishuDocReady(tabId, 20000);
+          return await waitForFeishuDocReady(tabInfo.tabId, 20000);
         }
         const [activeTab] = await chrome.tabs.query({ active: true, currentWindow: true });
         if (!activeTab || !activeTab.id) throw new Error('未找到活跃标签页');
@@ -529,50 +455,7 @@ const feishuBus = AgentBus.createAgentBusClient({
 
 feishuBus.start();
 
-async function pollRelayQueueOnce() {
-  const settings = await getSettings();
-  if (!settings.relayEnabled) return { ok: true, skipped: 'disabled' };
-
-  const baseUrl = normalizeBaseUrl(settings.relayBaseUrl);
-  const { relayBusyAt = 0 } = await chrome.storage.session.get('relayBusyAt');
-  if (relayBusyAt && Date.now() - relayBusyAt < LOCK_STALE_MS) {
-    return { ok: true, skipped: 'busy' };
-  }
-
-  await chrome.storage.session.set({ relayBusyAt: Date.now() });
-  let processed = 0;
-
-  try {
-    // Drain up to 5 queued jobs sequentially without waiting for the next alarm tick
-    for (let round = 0; round < 5; round++) {
-      let claimRes = null;
-      try {
-        claimRes = await relayJson(
-          baseUrl,
-          '/api/v1/feishu/jobs/claim',
-          'POST',
-          { worker_id: `feishu-ext-${chrome.runtime.id.slice(0, 8)}` },
-          4000
-        );
-      } catch (_) {
-        // Relay server offline — stay completely silent
-        break;
-      }
-
-      const job = claimRes && claimRes.data && claimRes.data.job;
-      if (!job) break;
-
-      await chrome.storage.session.set({ relayBusyAt: Date.now() });
-      await executeRelayJob(baseUrl, job);
-      processed += 1;
-    }
-    return { ok: true, processed };
-  } finally {
-    await chrome.storage.session.remove('relayBusyAt');
-  }
-}
-
-// ---- Top-Level Lifecycle Listeners ----
+// ---- Extension Lifecycle & UI Messages ----
 
 chrome.runtime.onInstalled.addListener(async () => {
   try {
@@ -584,31 +467,10 @@ chrome.runtime.onInstalled.addListener(async () => {
     if (Object.keys(missing).length > 0) {
       await chrome.storage.local.set(missing);
     }
-    const merged = await getSettings();
-    await ensureRelayAlarm(merged.relayEnabled);
-    await pollRelayQueueOnce();
   } catch (err) {
     console.error('[Feishu Doc Exporter SW] onInstalled failed:', err);
   }
 });
-
-chrome.runtime.onStartup.addListener(async () => {
-  try {
-    const settings = await getSettings();
-    await ensureRelayAlarm(settings.relayEnabled);
-    await pollRelayQueueOnce();
-  } catch (err) {
-    console.error('[Feishu Doc Exporter SW] onStartup failed:', err);
-  }
-});
-
-if (chrome.alarms) {
-  chrome.alarms.onAlarm.addListener(async (alarm) => {
-    if (alarm && alarm.name === ALARM_NAME) {
-      await pollRelayQueueOnce();
-    }
-  });
-}
 
 chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
   if (!request || typeof request !== 'object') return;
@@ -616,8 +478,7 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
   if (request.type === 'GET_SETTINGS') {
     (async () => {
       try {
-        const settings = await getSettings();
-        sendResponse({ ok: true, settings });
+        sendResponse({ ok: true, settings: await getSettings() });
       } catch (err) {
         sendResponse({ ok: false, error: err && err.message ? err.message : String(err) });
       }
@@ -628,8 +489,7 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
   if (request.type === 'SAVE_SETTINGS') {
     (async () => {
       try {
-        const settings = await saveSettingsPatch(request.settings || {});
-        sendResponse({ ok: true, settings });
+        sendResponse({ ok: true, settings: await saveSettingsPatch(request.settings || {}) });
       } catch (err) {
         sendResponse({ ok: false, error: err && err.message ? err.message : String(err) });
       }
@@ -640,8 +500,7 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
   if (request.type === 'FETCH_BINARY') {
     (async () => {
       try {
-        const result = await fetchBinaryWithFallback(request.url);
-        sendResponse(result);
+        sendResponse(await fetchBinaryWithFallback(request.url));
       } catch (err) {
         sendResponse({ ok: false, error: err && err.message ? err.message : String(err) });
       }
@@ -654,8 +513,7 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
       try {
         const url = request.dataUrl || request.url;
         if (!url) throw new Error('Missing download data URL');
-        const result = await downloadSilently(url, request.filename);
-        sendResponse(result);
+        sendResponse(await downloadSilently(url, request.filename));
       } catch (err) {
         sendResponse({ ok: false, error: err && err.message ? err.message : String(err) });
       }
@@ -668,8 +526,7 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
       try {
         const tabId = request.tabId || (sender && sender.tab && sender.tab.id);
         if (!tabId) throw new Error('Missing source tabId');
-        const result = await openExportRunnerTab(tabId);
-        sendResponse(result);
+        sendResponse(await openExportRunnerTab(tabId));
       } catch (err) {
         sendResponse({ ok: false, error: err && err.message ? err.message : String(err) });
       }
@@ -681,9 +538,14 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
     (async () => {
       try {
         const settings = await getSettings();
-        const baseUrl = normalizeBaseUrl(request.relayBaseUrl || settings.relayBaseUrl);
-        const res = await relayJson(baseUrl, '/api/v1/feishu/health', 'GET', undefined, 3000);
-        sendResponse({ ok: true, data: res && res.data ? res.data : res, baseUrl });
+        const baseUrl = AgentBus.normalizeBaseUrl(request.relayBaseUrl || settings.relayBaseUrl);
+        const res = await busHttpJson(baseUrl, '/api/v1/extensions/health', 'GET', undefined, 3000);
+        sendResponse({
+          ok: true,
+          wsConnected: feishuBus.isWsOpen(),
+          data: res && res.data ? res.data : res,
+          baseUrl
+        });
       } catch (err) {
         sendResponse({ ok: false, error: err && err.message ? err.message : String(err) });
       }
@@ -695,14 +557,11 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
     (async () => {
       try {
         await feishuBus.connectWs();
-        const [legacyRes, busRes] = await Promise.all([
-          pollRelayQueueOnce(),
-          feishuBus.pollOnce({ waitSeconds: 0 })
-        ]);
+        const busRes = await feishuBus.pollOnce({ waitSeconds: 0 });
         sendResponse({
           ok: true,
           wsConnected: feishuBus.isWsOpen(),
-          processed: (legacyRes.processed || 0) + (busRes.processed || 0)
+          processed: busRes.processed || 0
         });
       } catch (err) {
         sendResponse({ ok: false, error: err && err.message ? err.message : String(err) });
@@ -715,8 +574,8 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
     (async () => {
       try {
         const settings = await getSettings();
-        const baseUrl = normalizeBaseUrl(request.relayBaseUrl || settings.relayBaseUrl);
-        const res = await relayJson(baseUrl, '/api/v1/feishu/save', 'POST', request.payload, 60000);
+        const baseUrl = AgentBus.normalizeBaseUrl(request.relayBaseUrl || settings.relayBaseUrl);
+        const res = await busHttpJson(baseUrl, '/api/v1/extensions/artifacts', 'POST', request.payload, 60000);
         sendResponse({ ok: true, data: res && res.data ? res.data : res });
       } catch (err) {
         sendResponse({ ok: false, error: err && err.message ? err.message : String(err) });

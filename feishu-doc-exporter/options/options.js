@@ -98,10 +98,11 @@ async function checkRelayHealth(silent) {
       relayBaseUrl: els.inputRelayUrl.value.trim()
     });
     if (res && res.ok) {
-      const queued = (res.data && res.data.queued_jobs) || 0;
-      els.relayBadge.textContent = queued > 0 ? `在线 · 队列 ${queued}` : '在线';
+      const queued = (res.data && res.data.queued_commands) || 0;
+      const wsTag = res.wsConnected ? 'WS 在线' : '在线';
+      els.relayBadge.textContent = queued > 0 ? `${wsTag} · 队列 ${queued}` : wsTag;
       els.relayBadge.className = 'badge badge-ok';
-      if (!silent) showToast(`已连接本地中继（${res.baseUrl}）`, 'success');
+      if (!silent) showToast(`已连接本地中继（${res.baseUrl}，${wsTag}）`, 'success');
       return true;
     }
   } catch (_) {

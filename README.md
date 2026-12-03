@@ -12,7 +12,7 @@
 | [`super-x/`](super-x/) | **推荐安装**：X (Twitter) 全能聚合套件 | `superx.*` (`superx.status`, `superx.toggle_feature`, `superx.get_stats`) |
 | [`x-comment-cleaner/`](x-comment-cleaner/) | **推荐安装**：X 垃圾评论与引流 Bot 拦截助手（独立扩展） | `cleaner.*` (`cleaner.get_settings`, `cleaner.update_settings`, `cleaner.enqueue_batch_block`) |
 
-> 统一指令总线端点：`http://127.0.0.1:9090/api/v1/extensions`（能力自发现）、`/api/v1/extensions/presets`（预设模板）、`/api/v1/extensions/commands`（派发与同步等待）。
+> 统一 IoT 双向指令总线接入规范与唯一 SDK 源码：[`sdk/README.md`](sdk/README.md)（分发/校验：`node sdk/sync.mjs --check`）；服务端端点：`ws://127.0.0.1:9090/api/v1/extensions/ws` + `/api/v1/extensions/*`。
 
 ## 归档项目
 

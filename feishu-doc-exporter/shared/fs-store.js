@@ -396,26 +396,21 @@
 
     if (useRelay) {
       onProgress(92, `正在通过本地中继直接落盘到 ${relayOutputDir}...`);
-      const relayAssets = assets.map((a) => ({
-        path: a.name,
-        base64: bytesToBase64(a.data),
-        mime_type: a.mimeType || 'image/png'
-      }));
+      const relayArtifacts = [
+        { path: paths.markdownFilename, content_utf8: finalResult.markdown },
+        ...assets.map((a) => ({
+          path: a.name,
+          base64: bytesToBase64(a.data)
+        }))
+      ];
       const relayRes = await chrome.runtime.sendMessage({
         type: 'RELAY_SAVE_DIRECT',
         relayBaseUrl,
         payload: {
-          title: finalResult.title,
-          source_url: doc.url || '',
-          markdown: finalResult.markdown,
+          extension_id: 'feishu-doc-exporter',
           output_dir: relayOutputDir,
-          create_subfolder: createSubfolder,
-          assets: relayAssets,
-          stats: finalResult.stats,
-          images_total: initial.media.length,
-          images_downloaded: downloaded,
-          images_failed: failed,
-          engine: doc.engine || 'pagemain'
+          subfolder: createSubfolder ? paths.baseName : undefined,
+          artifacts: relayArtifacts
         }
       });
       if (!relayRes || !relayRes.ok) {
@@ -426,7 +421,9 @@
       return {
         ok: true,
         target: 'relay',
-        savedPath: savedData.markdown_path || `${relayOutputDir}\\${paths.markdownFilename}`,
+        savedPath: savedData.folder_path
+          ? `${savedData.folder_path}\\${paths.markdownFilename}`
+          : `${relayOutputDir}\\${paths.markdownFilename}`,
         title: finalResult.title,
         stats: finalResult.stats,
         imagesTotal: initial.media.length,
