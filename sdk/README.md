@@ -60,10 +60,11 @@ bus.start();
 | 服务端 → 插件 | `config.push` | 服务端单向实时下发配置（含 `auto_report`） |
 | 服务端 → 插件 | `command.dispatch` | 毫秒级下发 Agent 指令 |
 
-## 5. 内核 vs. 应用分离（免频繁发版）
+## 5. 内核 vs. 应用分离（各司其职、免频繁发版）
 
-- **稳定微内核（在插件内，装一次长期不发版）**：SDK 自动按 `manifest.json` 权限注册内置原语 `sys.ping`、`sys.tabs.*`（`list`/`open`/`close`）、`sys.dom.*`（纯声明式 CSS 选择器 `query`/`scroll`/`act`，零 `eval`，100% 符合 Chrome MV3 CSP）、`sys.storage.get`，再加上少量站点专属原生能力（如 `feishu.export`）。
-- **动态应用层（在服务端 `omni-relay-server` `presets/extension_apps.json`，随时热新增/改版，用户完全不用更新插件）**：通过声明式多步工作流把内核原语与原生能力组合为新应用，全程自动锁定在同一个 Chrome Profile 实例内执行，并支持 `finally_steps` 清理临时标签页：
+- **通用浏览器操作**：交给独立浏览器工具（OpenCLI / Playwright / CDP），不在 `sdk/` 里塞通用 RPA / DOM 自动化代码。
+- **插件侧 · 极薄 IoT 通信内核 + 垂直专精原子指令**：`sdk/` 只负责 WS 双工通道、心跳保活、多 Chrome Profile `instance_id` 隔离、服务端单向下发 `auto_report` 配置、动态指令注册与 `sys.ping` 探活；每个扩展专注把**自己那一个垂直站点的深度能力**做到极致并注册为原子指令（如 `feishu.export`、`serp.search_and_extract`、`relay.open_and_capture`）。
+- **服务端 · 声明式应用层（`omni-relay-server` `presets/extension_apps.json`）**：把各扩展的垂直原子能力编排成多步工作流 App，支持热部署与单实例锁定，**业务流程迭代完全不需要重新发版 Chrome 插件**：
 
 ```bash
 # 查看服务端已部署的应用
@@ -73,7 +74,7 @@ node D:\omni-relay-server\bin\ext-bus.mjs apps
 node D:\omni-relay-server\bin\ext-bus.mjs app-set --file my-new-app.json
 
 # 在指定账号 Chrome 实例运行应用
-node D:\omni-relay-server\bin\ext-bus.mjs app-run extract_page_links --profile work --param url=https://example.com --json
+node D:\omni-relay-server\bin\ext-bus.mjs app-run feishu_inspect_and_export --profile work --param url=https://my.feishu.cn/wiki/xxx --json
 ```
 
 ## 常用维护命令
