@@ -3,8 +3,9 @@
  * 高内聚管理 Tab 调试器挂载、网络 HTTP 请求/响应体提取与 WebSocket 实时数据帧监听。
  */
 
-import { shouldTrackRequest, shouldTrackWebSocket } from './sites.js';
+import { shouldTrackRequest, shouldTrackWebSocket, matchSiteByUrl } from './sites.js';
 import { createEnvelope, sendEnvelope } from './relay-client.js';
+import { getSettings } from './storage.js';
 
 const DEBUGGER_VERSION = '1.3';
 
@@ -63,16 +64,25 @@ export class CdpEngine {
     return task;
   }
 
-  async detach(tabId) {
+  async detach(tabId, { skipDebuggerApi = false } = {}) {
+    const wasTracked =
+      this.attachedTabs.has(tabId) ||
+      this.attachingTabs.has(tabId) ||
+      this.tabContexts.has(tabId);
+
     this.attachedTabs.delete(tabId);
     this.attachingTabs.delete(tabId);
     this.tabContexts.delete(tabId);
     this.tabErrors.delete(tabId);
     this._clearTabRequests(tabId);
 
+    if (skipDebuggerApi || !wasTracked) {
+      return;
+    }
+
     try {
       await this._sendCommand(tabId, 'Network.disable');
-      await new Promise((resolve) => chrome.debugger.detach({ tabId }, resolve));
+      await this._rawDetach(tabId);
     } catch {
       // 忽略已关闭或已分离产生的错误
     }
@@ -84,9 +94,22 @@ export class CdpEngine {
     }
   }
 
-  handleEvent(tabId, method, params) {
-    if (!this.attachedTabs.has(tabId)) return;
-    const ctx = this.tabContexts.get(tabId);
+  async handleEvent(tabId, method, params) {
+    if (!this.attachedTabs.has(tabId)) {
+      this.attachedTabs.add(tabId);
+    }
+    let ctx = this.tabContexts.get(tabId);
+    if (!ctx) {
+      const tab = await chrome.tabs.get(tabId).catch(() => null);
+      if (tab?.url) {
+        const site = matchSiteByUrl(tab.url);
+        if (site) {
+          const cfg = await getSettings();
+          ctx = { site, endpointUrl: cfg.endpointUrl, sourceUrl: tab.url };
+          this.tabContexts.set(tabId, ctx);
+        }
+      }
+    }
     if (!ctx) return;
 
     switch (method) {
@@ -222,7 +245,20 @@ export class CdpEngine {
       chrome.debugger.attach({ tabId }, DEBUGGER_VERSION, () => {
         if (chrome.runtime.lastError) {
           const msg = chrome.runtime.lastError.message || '';
-          const isBusy = /another debugger|already attached|debugger.*use|DevTools/i.test(msg);
+          if (/already attached/i.test(msg)) {
+            // Service Worker 重启后发现已有挂载，先复位分离再立即重新挂载
+            this._rawDetach(tabId).then(() => {
+              chrome.debugger.attach({ tabId }, DEBUGGER_VERSION, () => {
+                if (chrome.runtime.lastError) {
+                  resolve({ ok: false, isAttached: false, error: chrome.runtime.lastError.message });
+                } else {
+                  resolve({ ok: true, isAttached: true });
+                }
+              });
+            });
+            return;
+          }
+          const isBusy = /another debugger|debugger.*use|DevTools/i.test(msg);
           resolve({
             ok: false,
             isAttached: false,
@@ -232,6 +268,16 @@ export class CdpEngine {
           return;
         }
         resolve({ ok: true, isAttached: true });
+      });
+    });
+  }
+
+  _rawDetach(tabId) {
+    return new Promise((resolve) => {
+      chrome.debugger.detach({ tabId }, () => {
+        // 显式消费 lastError，避免 chrome:// 页面或已关闭标签页产生 Unchecked runtime.lastError
+        void chrome.runtime.lastError;
+        resolve();
       });
     });
   }

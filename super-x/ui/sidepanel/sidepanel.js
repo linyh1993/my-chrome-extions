@@ -1091,7 +1091,7 @@ document.addEventListener("DOMContentLoaded", async () => {
     btnStopEnrich.addEventListener("click", async () => {
       const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
       if (tab && tab.id) {
-        chrome.tabs.sendMessage(tab.id, { type: "SUPERX_FOLLOW_LIST_STOP_ENRICH" });
+        chrome.tabs.sendMessage(tab.id, { type: "SUPERX_FOLLOW_LIST_STOP_ENRICH" }).catch(() => {});
       }
       isEnrichRunning = false;
       stopEnrichPolling();
@@ -1190,7 +1190,7 @@ document.addEventListener("DOMContentLoaded", async () => {
     btnStopBatchAdd.addEventListener("click", async () => {
       const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
       if (tab && tab.id) {
-        chrome.tabs.sendMessage(tab.id, { type: "SUPERX_FOLLOW_LIST_STOP_JOB" });
+        chrome.tabs.sendMessage(tab.id, { type: "SUPERX_FOLLOW_LIST_STOP_JOB" }).catch(() => {});
       }
       isTaskRunning = false;
       stopTaskPolling();

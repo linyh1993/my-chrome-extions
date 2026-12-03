@@ -228,6 +228,7 @@ document.addEventListener("DOMContentLoaded", async () => {
         tabId: tab.id,
         tab: targetTab
       }, (res) => {
+        if (chrome.runtime.lastError) return;
         if (res && res.success) {
           window.close();
         }

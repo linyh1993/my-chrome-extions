@@ -37,6 +37,7 @@ function scanAndSyncTabs() {
   getSettings().then((cfg) => {
     if (!cfg.enabled) return;
     chrome.tabs.query({ url: getAllSiteUrlPatterns() }, (tabs) => {
+      if (chrome.runtime.lastError || !Array.isArray(tabs)) return;
       for (const tab of tabs) {
         if (tab.id) ensureTabAttached(tab.id);
       }
@@ -64,7 +65,7 @@ chrome.debugger.onEvent.addListener((source, method, params) => {
 chrome.debugger.onDetach.addListener((source, reason) => {
   if (source.tabId) {
     console.warn(`[OmniRelay] Debugger detached from tab ${source.tabId}, reason: ${reason}`);
-    cdp.detach(source.tabId);
+    cdp.detach(source.tabId, { skipDebuggerApi: true });
     // 自愈看门狗：如果标签页仍在采集站点上，1.5 秒后自动重新挂载
     setTimeout(() => {
       ensureTabAttached(source.tabId);
@@ -74,7 +75,7 @@ chrome.debugger.onDetach.addListener((source, reason) => {
 
 // 周期性健康巡检（看门狗），使用 chrome.alarms 确保 Service Worker 挂起后按期唤醒保持挂载
 try {
-  chrome.alarms.create('omni_watchdog', { periodInMinutes: 0.25 });
+  chrome.alarms.create('omni_watchdog', { periodInMinutes: 0.5 });
   chrome.alarms.onAlarm.addListener((alarm) => {
     if (alarm.name === 'omni_watchdog') {
       scanAndSyncTabs();
@@ -93,7 +94,9 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
   if (changeInfo.status !== 'complete' || !tab?.url) return;
   const site = matchSiteByUrl(tab.url);
   if (!site) {
-    cdp.detach(tabId);
+    if (cdp.isAttached(tabId) || cdp.isAttaching(tabId)) {
+      cdp.detach(tabId);
+    }
   } else {
     ensureTabAttached(tabId);
   }

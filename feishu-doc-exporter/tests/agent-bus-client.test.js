@@ -279,6 +279,42 @@ assert.deepStrictEqual(specs[0].params_schema, { text: 'string' });
     const idB = await profileB.getInstanceId();
     assert.notStrictEqual(idA, idB, 'Isolated instances must have distinct instance_ids');
 
+    // 8. Preflight skips WebSocket instantiation when server is offline (avoids Chrome Extension Errors badge)
+    let wsCreatedCount = 0;
+    let serverOnline = false;
+    class CountingWebSocket extends MockWebSocket {
+      constructor(url) {
+        super(url);
+        wsCreatedCount += 1;
+      }
+    }
+    globalThis.fetch = async (url) => {
+      if (url.endsWith('/api/v1/extensions/health')) {
+        if (!serverOnline) throw new Error('connect ECONNREFUSED 127.0.0.1:9090');
+        return { ok: true, status: 200, async json() { return { ok: true }; } };
+      }
+      return { ok: true, status: 200, async json() { return {}; } };
+    };
+
+    const guardedClient = createAgentBusClient({
+      extensionId: 'guarded-ext',
+      WebSocketCtor: CountingWebSocket,
+      preflightHealth: true
+    });
+    const offlineOk = await guardedClient.connectWs();
+    assert.strictEqual(offlineOk, false, 'connectWs should return false when health preflight fails');
+    assert.strictEqual(wsCreatedCount, 0, 'WebSocket must NOT be constructed while server is offline');
+
+    serverOnline = true;
+    const [onlineOkA, onlineOkB] = await Promise.all([
+      guardedClient.connectWs(),
+      guardedClient.connectWs()
+    ]);
+    assert.strictEqual(onlineOkA, true);
+    assert.strictEqual(onlineOkB, true);
+    assert.strictEqual(wsCreatedCount, 1, 'Concurrent connectWs calls must share one WebSocket');
+    guardedClient.disconnect();
+
     wsClient.disconnect();
     console.log('PASS: agent-bus-client.test.js');
   } finally {

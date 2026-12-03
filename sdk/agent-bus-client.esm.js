@@ -131,6 +131,7 @@ export function createAgentBusClient(config) {
   const WebSocketCtor = config.WebSocketCtor || (typeof WebSocket !== 'undefined' ? WebSocket : null);
 
   let ws = null;
+  let connectInFlight = null;
   let heartbeatTimer = null;
   let reconnectTimer = null;
   let reconnectDelayMs = 2000;
@@ -401,77 +402,118 @@ export function createAgentBusClient(config) {
     }
   }
 
+  async function isServerReachable(baseUrl, token, timeoutMs = 2000) {
+    if (typeof fetch !== 'function') return true;
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
+    try {
+      const headers = {};
+      if (token) headers['X-Relay-Token'] = token;
+      const res = await fetch(`${normalizeBaseUrl(baseUrl)}/api/v1/extensions/health`, {
+        method: 'GET',
+        headers,
+        signal: controller ? controller.signal : undefined
+      });
+      return Boolean(res && res.ok);
+    } catch (_) {
+      return false;
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+
   async function connectWs() {
     if (!WebSocketCtor) return false;
     if (ws && (ws.readyState === 0 || ws.readyState === 1)) {
       return true;
     }
+    if (connectInFlight) return connectInFlight;
 
-    const [instanceId, deviceCfg, runtimeCfg] = await Promise.all([
-      getOrCreateInstanceId(),
-      loadDeviceConfig(),
-      getRuntimeConfig()
-    ]);
-    const wsUrl = toWebSocketUrl(runtimeCfg.baseUrl, runtimeCfg.token);
+    connectInFlight = (async () => {
+      const [instanceId, deviceCfg, runtimeCfg] = await Promise.all([
+        getOrCreateInstanceId(),
+        loadDeviceConfig(),
+        getRuntimeConfig()
+      ]);
 
-    let socket = null;
-    try {
-      socket = new WebSocketCtor(wsUrl);
-    } catch (_) {
-      scheduleReconnect();
-      return false;
-    }
-
-    ws = socket;
-
-    socket.addEventListener('open', () => {
-      if (ws !== socket) return;
-      reconnectDelayMs = 2000;
-      sendWsFrame({
-        type: 'hello',
-        extension_id: extensionId,
-        instance_id: instanceId,
-        label: deviceCfg.label || '',
-        version,
-        name,
-        commands: buildCommandSpecs(commands)
-      });
-      startHeartbeatTimer();
-    });
-
-    socket.addEventListener('message', (event) => {
-      if (ws !== socket) return;
-      let frame = null;
-      try {
-        frame = JSON.parse(typeof event.data === 'string' ? event.data : String(event.data || ''));
-      } catch (_) {
-        return;
-      }
-      if (!frame || typeof frame !== 'object') return;
-
-      if (frame.type === 'hello.ack' || frame.type === 'config.push') {
-        if (frame.config) {
-          applyServerConfig(frame.config);
+      const shouldPreflight = config.preflightHealth !== undefined
+        ? Boolean(config.preflightHealth)
+        : (!config.WebSocketCtor && typeof fetch === 'function');
+      if (shouldPreflight) {
+        const reachable = await isServerReachable(runtimeCfg.baseUrl, runtimeCfg.token);
+        if (!reachable) {
+          scheduleReconnect();
+          return false;
         }
-        return;
       }
 
-      if (frame.type === 'command.dispatch' && frame.command) {
-        executeCommand(activeRuntime.baseUrl, activeRuntime.token, frame.command, true);
-      }
-    });
+      const wsUrl = toWebSocketUrl(runtimeCfg.baseUrl, runtimeCfg.token);
 
-    const handleDisconnect = () => {
-      if (ws === socket) {
-        ws = null;
-        stopHeartbeatTimer();
+      let socket = null;
+      try {
+        socket = new WebSocketCtor(wsUrl);
+      } catch (_) {
         scheduleReconnect();
+        return false;
       }
-    };
 
-    socket.addEventListener('close', handleDisconnect);
-    socket.addEventListener('error', handleDisconnect);
-    return true;
+      ws = socket;
+
+      socket.addEventListener('open', () => {
+        if (ws !== socket) return;
+        reconnectDelayMs = 2000;
+        sendWsFrame({
+          type: 'hello',
+          extension_id: extensionId,
+          instance_id: instanceId,
+          label: deviceCfg.label || '',
+          version,
+          name,
+          commands: buildCommandSpecs(commands)
+        });
+        startHeartbeatTimer();
+      });
+
+      socket.addEventListener('message', (event) => {
+        if (ws !== socket) return;
+        let frame = null;
+        try {
+          frame = JSON.parse(typeof event.data === 'string' ? event.data : String(event.data || ''));
+        } catch (_) {
+          return;
+        }
+        if (!frame || typeof frame !== 'object') return;
+
+        if (frame.type === 'hello.ack' || frame.type === 'config.push') {
+          if (frame.config) {
+            applyServerConfig(frame.config);
+          }
+          return;
+        }
+
+        if (frame.type === 'command.dispatch' && frame.command) {
+          executeCommand(activeRuntime.baseUrl, activeRuntime.token, frame.command, true);
+        }
+      });
+
+      const handleDisconnect = () => {
+        if (ws === socket) {
+          ws = null;
+          stopHeartbeatTimer();
+          scheduleReconnect();
+        }
+      };
+
+      socket.addEventListener('close', handleDisconnect);
+      socket.addEventListener('error', handleDisconnect);
+      return true;
+    })();
+
+    try {
+      return await connectInFlight;
+    } finally {
+      connectInFlight = null;
+    }
   }
 
   async function ensureWatchdogAlarm() {
