@@ -2,14 +2,17 @@
 
 本目录是 `D:\my-chrome-extions` 全系列扩展接入 `D:\omni-relay-server` 统一指令总线（`/api/v1/extensions`）的**唯一源码真相（Single Source of Truth）**。
 
-## 3 条核心架构不变量
+## 4 条核心架构不变量
 
 1. **控制面常在线，自主上报由服务端单向下发（IoT 设备影子）**：
    - 每个扩展启动即与 `ws://127.0.0.1:9090/api/v1/extensions/ws` 建立全双工 WebSocket + 心跳保活（`chrome.alarms` 休眠自愈）。
    - `auto_report`（是否主动上报数据/遥测）由服务端通过 `config.push` 单向下发。`auto_report = false` **只关闭插件自主上报，永不阻断服务端下发指令**。
-2. **服务端 100% 插件无关（零硬编码）**：
-   - 服务端不写死任何插件名称或指令列表；新插件上线发 `hello` 声明 `commands` 后，全星系 Agent 立即通过 `GET /api/v1/extensions` 自发现并调用。
-3. **小指令走 WebSocket，大产物走 HTTP**：
+2. **多 Chrome 账号 / 多实例天然隔离（`instance_id` + `label`）**：
+   - 同一解压目录加载在多个不同 Chrome Profile（如个人账号、工作账号）时，尽管 `chrome.runtime.id` 相同，SDK 会在每个 Profile 独立的 `chrome.storage.local` 持久化唯一 `instance_id`（`<extensionId>@inst-<8位随机hex>`），互不顶号。
+   - 配置支持两级继承（扩展级默认 → 实例级覆盖），可只给工作号开启 `auto_report` 或打标 `label: "work"`；派发指令可精确指定 `--instance` 或 `--profile work`，绝不串号。
+3. **动态指令与强扩展性（服务端零硬编码）**：
+   - 服务端不写死任何插件名或指令列表；插件运行期可随时调用 `bus.registerCommand(name, spec)` / `bus.unregisterCommand(name)`，SDK 自动通过 `capabilities.update` 帧实时同步服务端；也支持 `onUnknownCommand(cmd, params, ctx)` 通配处理器。
+4. **小指令走 WebSocket，大产物走 HTTP**：
    - 控制帧、心跳、进度与轻量 JSON 结果毫秒级走 WS；多 MB 文件/图片（`artifacts`）自动走 HTTP `/complete` 或 `/artifacts` 落盘，规避 WS 帧体积上限。
 
 ## 新扩展 3 步接入（服务端零改动）

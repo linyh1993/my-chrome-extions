@@ -238,6 +238,35 @@ assert.deepStrictEqual(specs[0].params_schema, { text: 'string' });
     assert.strictEqual(sentTelemetry.sent, true);
     assert.ok(wsSent.some((f) => f.type === 'telemetry' && f.event_type === 'test_event'));
 
+    // 5. Dynamic runtime command registration & unregistration pushes capabilities.update
+    wsClient.registerCommand('demo.dynamic', {
+      description: 'Added at runtime',
+      handler: async (p) => ({ dyn: p.v * 2 })
+    });
+    const capUpdate1 = wsSent.filter((f) => f.type === 'capabilities.update').pop();
+    assert.ok(capUpdate1.commands.some((c) => c.name === 'demo.dynamic'));
+
+    mockSocketInstance.emit('message', {
+      data: JSON.stringify({
+        type: 'command.dispatch',
+        command: { command_id: 'cmd-dyn-1', command: 'demo.dynamic', params: { v: 21 } }
+      })
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    const dynRes = wsSent.find((f) => f.type === 'command.result' && f.command_id === 'cmd-dyn-1');
+    assert.strictEqual(dynRes.result.dyn, 42);
+
+    wsClient.unregisterCommand('demo.dynamic');
+    const capUpdate2 = wsSent.filter((f) => f.type === 'capabilities.update').pop();
+    assert.ok(!capUpdate2.commands.some((c) => c.name === 'demo.dynamic'));
+
+    // 6. Two isolated Chrome profiles with identical chrome.runtime.id get distinct instance_ids
+    const profileA = createAgentBusClient({ extensionId: 'same-ext' });
+    const profileB = createAgentBusClient({ extensionId: 'same-ext' });
+    const idA = await profileA.getInstanceId();
+    const idB = await profileB.getInstanceId();
+    assert.notStrictEqual(idA, idB, 'Isolated instances must have distinct instance_ids');
+
     wsClient.disconnect();
     console.log('PASS: agent-bus-client.test.js');
   } finally {

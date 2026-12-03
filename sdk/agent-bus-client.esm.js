@@ -1,6 +1,7 @@
 /**
  * Unified IoT-Style Agent Bus Client for Chrome MV3 Extensions (ES Module flavor).
- * Full-duplex WebSocket channel (ws://127.0.0.1:9090/api/v1/extensions/ws) + HTTP fallback.
+ * Multi-profile isolated `instance_id`, dynamic commands (`registerCommand` / `capabilities.update`),
+ * full-duplex WebSocket + server-pushed `auto_report` config shadow.
  */
 
 export const DEFAULT_BASE_URL = 'http://127.0.0.1:9090';
@@ -9,6 +10,7 @@ const MAX_WS_RESULT_CHARS = 256 * 1024;
 export const DEFAULT_DEVICE_CONFIG = {
   auto_report: false,
   heartbeat_interval_sec: 20,
+  label: '',
   extra: {}
 };
 
@@ -24,6 +26,20 @@ export function toWebSocketUrl(httpBaseUrl, token) {
     .replace(/^http:\/\//i, 'ws://');
   const url = `${wsBase}/api/v1/extensions/ws`;
   return token ? `${url}?token=${encodeURIComponent(token)}` : url;
+}
+
+function randomHex(bytesLen) {
+  const n = bytesLen || 4;
+  if (typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function') {
+    const arr = new Uint8Array(n);
+    crypto.getRandomValues(arr);
+    return Array.from(arr, (b) => b.toString(16).padStart(2, '0')).join('');
+  }
+  let out = '';
+  for (let i = 0; i < n * 2; i++) {
+    out += Math.floor(Math.random() * 16).toString(16);
+  }
+  return out;
 }
 
 export function buildCommandSpecs(commandsMap) {
@@ -89,11 +105,11 @@ export function createAgentBusClient(config) {
       ? chrome.runtime.getManifest().version
       : '1.0.0')
   );
-  const commands = config.commands || {};
-  const commandSpecs = buildCommandSpecs(commands);
+  const commands = { ...(config.commands || {}) };
   const alarmName = `agent-bus-watchdog:${extensionId}`;
   const lockKey = `agentBusLock:${extensionId}`;
   const configStorageKey = `agentBusConfig:${extensionId}`;
+  const instanceStorageKey = `agentBusInstanceId:${extensionId}`;
   const periodInMinutes = typeof config.periodInMinutes === 'number' ? config.periodInMinutes : 0.5;
   const longPollSeconds = typeof config.longPollSeconds === 'number' ? config.longPollSeconds : 8;
   const WebSocketCtor = config.WebSocketCtor || (typeof WebSocket !== 'undefined' ? WebSocket : null);
@@ -102,7 +118,11 @@ export function createAgentBusClient(config) {
   let heartbeatTimer = null;
   let reconnectTimer = null;
   let reconnectDelayMs = 2000;
-  let cachedConfig = { ...DEFAULT_DEVICE_CONFIG };
+  let cachedInstanceId = config.instanceId ? String(config.instanceId) : '';
+  let cachedConfig = {
+    ...DEFAULT_DEVICE_CONFIG,
+    label: config.label ? String(config.label) : ''
+  };
   let activeRuntime = { baseUrl: DEFAULT_BASE_URL, token: '' };
 
   async function getRuntimeConfig() {
@@ -114,11 +134,28 @@ export function createAgentBusClient(config) {
     return { baseUrl, token };
   }
 
-  function getWorkerId() {
-    const idPart = typeof chrome !== 'undefined' && chrome.runtime && chrome.runtime.id
-      ? chrome.runtime.id.slice(0, 8)
-      : 'local';
-    return `${extensionId}-${idPart}`;
+  async function getOrCreateInstanceId() {
+    if (cachedInstanceId) return cachedInstanceId;
+    if (typeof chrome !== 'undefined' && chrome.storage && chrome.storage.local) {
+      try {
+        const data = await chrome.storage.local.get(instanceStorageKey);
+        if (data && typeof data[instanceStorageKey] === 'string' && data[instanceStorageKey].trim()) {
+          cachedInstanceId = data[instanceStorageKey].trim();
+          return cachedInstanceId;
+        }
+      } catch (_) {
+        // ignore
+      }
+    }
+    cachedInstanceId = `${extensionId}@inst-${randomHex(4)}`;
+    if (typeof chrome !== 'undefined' && chrome.storage && chrome.storage.local) {
+      try {
+        await chrome.storage.local.set({ [instanceStorageKey]: cachedInstanceId });
+      } catch (_) {
+        // ignore
+      }
+    }
+    return cachedInstanceId;
   }
 
   async function loadDeviceConfig() {
@@ -140,6 +177,7 @@ export function createAgentBusClient(config) {
     const merged = {
       auto_report: Boolean(nextConfig.auto_report),
       heartbeat_interval_sec: Math.max(5, Math.min(120, Number(nextConfig.heartbeat_interval_sec) || 20)),
+      label: nextConfig.label !== undefined ? String(nextConfig.label || '') : (cachedConfig.label || ''),
       extra: nextConfig.extra && typeof nextConfig.extra === 'object' ? { ...nextConfig.extra } : {}
     };
     const prevHeartbeat = cachedConfig.heartbeat_interval_sec;
@@ -179,6 +217,28 @@ export function createAgentBusClient(config) {
     } catch (_) {
       return false;
     }
+  }
+
+  function pushCapabilitiesUpdate() {
+    return sendWsFrame({
+      type: 'capabilities.update',
+      commands: buildCommandSpecs(commands)
+    });
+  }
+
+  function registerCommand(commandName, specOrHandler) {
+    if (!commandName || !specOrHandler) {
+      throw new Error('registerCommand requires commandName and handler/spec');
+    }
+    commands[String(commandName)] = specOrHandler;
+    pushCapabilitiesUpdate();
+    return buildCommandSpecs(commands);
+  }
+
+  function unregisterCommand(commandName) {
+    delete commands[String(commandName)];
+    pushCapabilitiesUpdate();
+    return buildCommandSpecs(commands);
   }
 
   function stopHeartbeatTimer() {
@@ -230,7 +290,9 @@ export function createAgentBusClient(config) {
 
   async function executeCommand(baseUrl, token, cmd, preferWs) {
     const handler = resolveHandler(commands, cmd.command);
-    if (!handler) {
+    const fallbackHandler = typeof config.onUnknownCommand === 'function' ? config.onUnknownCommand : null;
+
+    if (!handler && !fallbackHandler) {
       const errMsg = `Unsupported command "${cmd.command}" on extension "${extensionId}"`;
       if (!preferWs || !sendWsFrame({ type: 'command.error', command_id: cmd.command_id, error: errMsg })) {
         await requestJson(
@@ -246,15 +308,19 @@ export function createAgentBusClient(config) {
     }
 
     try {
+      const instanceId = await getOrCreateInstanceId();
       const ctx = {
         commandId: cmd.command_id,
         command: cmd.command,
         preset: cmd.preset || null,
+        instanceId,
         deviceConfig: { ...cachedConfig },
         reportProgress: (percent, detail) =>
           reportProgress(baseUrl, token, cmd.command_id, percent, detail, preferWs)
       };
-      const rawOutput = await handler(cmd.params || {}, ctx);
+      const rawOutput = handler
+        ? await handler(cmd.params || {}, ctx)
+        : await fallbackHandler(cmd.command, cmd.params || {}, ctx);
 
       let payload = { result: rawOutput };
       let hasArtifacts = false;
@@ -320,9 +386,12 @@ export function createAgentBusClient(config) {
       return true;
     }
 
-    await loadDeviceConfig();
-    const { baseUrl, token } = await getRuntimeConfig();
-    const wsUrl = toWebSocketUrl(baseUrl, token);
+    const [instanceId, deviceCfg, runtimeCfg] = await Promise.all([
+      getOrCreateInstanceId(),
+      loadDeviceConfig(),
+      getRuntimeConfig()
+    ]);
+    const wsUrl = toWebSocketUrl(runtimeCfg.baseUrl, runtimeCfg.token);
 
     let socket = null;
     try {
@@ -340,10 +409,11 @@ export function createAgentBusClient(config) {
       sendWsFrame({
         type: 'hello',
         extension_id: extensionId,
-        worker_id: getWorkerId(),
+        instance_id: instanceId,
+        label: deviceCfg.label || '',
         version,
         name,
-        commands: commandSpecs
+        commands: buildCommandSpecs(commands)
       });
       startHeartbeatTimer();
     });
@@ -389,7 +459,12 @@ export function createAgentBusClient(config) {
   }
 
   async function pollOnce(pollOpts) {
-    const { baseUrl, token } = await getRuntimeConfig();
+    const [instanceId, deviceCfg, runtimeCfg] = await Promise.all([
+      getOrCreateInstanceId(),
+      loadDeviceConfig(),
+      getRuntimeConfig()
+    ]);
+    const { baseUrl, token } = runtimeCfg;
     const waitOnFirst = pollOpts && typeof pollOpts.waitSeconds === 'number'
       ? pollOpts.waitSeconds
       : longPollSeconds;
@@ -417,10 +492,11 @@ export function createAgentBusClient(config) {
             'POST',
             {
               extension_id: extensionId,
-              worker_id: getWorkerId(),
+              instance_id: instanceId,
+              label: deviceCfg.label || '',
               version,
               name,
-              commands: commandSpecs,
+              commands: buildCommandSpecs(commands),
               wait_seconds: waitSec
             },
             reqTimeoutMs,
@@ -519,7 +595,12 @@ export function createAgentBusClient(config) {
 
   return {
     extensionId,
-    commandSpecs,
+    getInstanceId: getOrCreateInstanceId,
+    get commandSpecs() {
+      return buildCommandSpecs(commands);
+    },
+    registerCommand,
+    unregisterCommand,
     connectWs,
     disconnect,
     isWsOpen,
