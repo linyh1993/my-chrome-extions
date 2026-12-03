@@ -60,6 +60,22 @@ bus.start();
 | 服务端 → 插件 | `config.push` | 服务端单向实时下发配置（含 `auto_report`） |
 | 服务端 → 插件 | `command.dispatch` | 毫秒级下发 Agent 指令 |
 
+## 5. 内核 vs. 应用分离（免频繁发版）
+
+- **稳定微内核（在插件内，装一次长期不发版）**：SDK 自动按 `manifest.json` 权限注册内置原语 `sys.ping`、`sys.tabs.*`（`list`/`open`/`close`）、`sys.dom.*`（纯声明式 CSS 选择器 `query`/`scroll`/`act`，零 `eval`，100% 符合 Chrome MV3 CSP）、`sys.storage.get`，再加上少量站点专属原生能力（如 `feishu.export`）。
+- **动态应用层（在服务端 `omni-relay-server` `presets/extension_apps.json`，随时热新增/改版，用户完全不用更新插件）**：通过声明式多步工作流把内核原语与原生能力组合为新应用，全程自动锁定在同一个 Chrome Profile 实例内执行，并支持 `finally_steps` 清理临时标签页：
+
+```bash
+# 查看服务端已部署的应用
+node D:\omni-relay-server\bin\ext-bus.mjs apps
+
+# 热部署一个新应用（零扩展发版）
+node D:\omni-relay-server\bin\ext-bus.mjs app-set --file my-new-app.json
+
+# 在指定账号 Chrome 实例运行应用
+node D:\omni-relay-server\bin\ext-bus.mjs app-run extract_page_links --profile work --param url=https://example.com --json
+```
+
 ## 常用维护命令
 
 ```bash

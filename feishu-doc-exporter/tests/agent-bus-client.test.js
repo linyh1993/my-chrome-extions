@@ -260,7 +260,19 @@ assert.deepStrictEqual(specs[0].params_schema, { text: 'string' });
     const capUpdate2 = wsSent.filter((f) => f.type === 'capabilities.update').pop();
     assert.ok(!capUpdate2.commands.some((c) => c.name === 'demo.dynamic'));
 
-    // 6. Two isolated Chrome profiles with identical chrome.runtime.id get distinct instance_ids
+    // 6. Built-in sys.ping microkernel primitive works without plugin registering it
+    assert.ok(wsClient.commandSpecs.some((c) => c.name === 'sys.ping'), 'Expected built-in sys.ping kernel primitive');
+    mockSocketInstance.emit('message', {
+      data: JSON.stringify({
+        type: 'command.dispatch',
+        command: { command_id: 'cmd-sys-ping', command: 'sys.ping', params: {} }
+      })
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    const sysPingRes = wsSent.find((f) => f.type === 'command.result' && f.command_id === 'cmd-sys-ping');
+    assert.ok(sysPingRes && sysPingRes.result.ok === true && sysPingRes.result.extension_id === 'demo-ws');
+
+    // 7. Two isolated Chrome profiles with identical chrome.runtime.id get distinct instance_ids
     const profileA = createAgentBusClient({ extensionId: 'same-ext' });
     const profileB = createAgentBusClient({ extensionId: 'same-ext' });
     const idA = await profileA.getInstanceId();

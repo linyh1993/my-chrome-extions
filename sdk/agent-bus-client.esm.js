@@ -59,6 +59,223 @@ export function buildCommandSpecs(commandsMap) {
   return specs;
 }
 
+function kernelSleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function buildKernelPrimitives(extensionId, getInstanceId, getDeviceConfig) {
+  const primitives = {};
+
+  primitives['sys.ping'] = {
+    description: 'Kernel liveness check returning instance_id, extension_id, and device config',
+    paramsSchema: {},
+    handler: async () => ({
+      ok: true,
+      extension_id: extensionId,
+      instance_id: await getInstanceId(),
+      config: await getDeviceConfig(),
+      ts: new Date().toISOString()
+    })
+  };
+
+  if (typeof chrome !== 'undefined' && chrome.tabs) {
+    primitives['sys.tabs.list'] = {
+      description: 'List tabs in this Chrome profile (optional url_includes filter)',
+      paramsSchema: { url_includes: 'string?', active_only: 'boolean?' },
+      handler: async (params) => {
+        const query = params.active_only ? { active: true, currentWindow: true } : {};
+        const tabs = await chrome.tabs.query(query);
+        const filter = String(params.url_includes || '').toLowerCase();
+        return tabs
+          .filter((t) => !filter || String(t.url || '').toLowerCase().includes(filter))
+          .map((t) => ({ tabId: t.id, title: t.title || '', url: t.url || '', active: Boolean(t.active) }));
+      }
+    };
+
+    primitives['sys.tabs.open'] = {
+      description: 'Open or reuse a URL tab in this Chrome profile and optionally wait for load complete',
+      paramsSchema: { url: 'string', reuse: 'boolean?', active: 'boolean?', wait_complete: 'boolean?', timeout_ms: 'number?' },
+      handler: async (params) => {
+        const url = String(params.url || '').trim();
+        if (!/^https?:\/\//i.test(url)) throw new Error('sys.tabs.open requires a valid http(s) url');
+        let tab = null;
+        let created = false;
+        if (params.reuse !== false) {
+          const normTarget = url.split('#')[0].replace(/\/+$/, '');
+          const existing = await chrome.tabs.query({});
+          tab = existing.find((t) => t.id && t.url && t.url.split('#')[0].replace(/\/+$/, '') === normTarget) || null;
+        }
+        if (!tab) {
+          tab = await chrome.tabs.create({ url, active: Boolean(params.active) });
+          created = true;
+        }
+        if (params.wait_complete !== false && tab && tab.id) {
+          const deadline = Date.now() + Math.max(2000, Math.min(60000, Number(params.timeout_ms) || 25000));
+          while (Date.now() < deadline) {
+            const fresh = await chrome.tabs.get(tab.id);
+            if (fresh && fresh.status === 'complete') {
+              tab = fresh;
+              break;
+            }
+            await kernelSleep(350);
+          }
+        }
+        return { tabId: tab.id, url: tab.url || url, title: tab.title || '', created };
+      }
+    };
+
+    primitives['sys.tabs.close'] = {
+      description: 'Close a tab by tabId in this Chrome profile',
+      paramsSchema: { tab_id: 'number' },
+      handler: async (params) => {
+        const tabId = Number(params.tab_id);
+        if (!Number.isFinite(tabId)) throw new Error('sys.tabs.close requires numeric tab_id');
+        try {
+          await chrome.tabs.remove(tabId);
+          return { closed: true, tabId };
+        } catch (err) {
+          return { closed: false, tabId, reason: err && err.message ? err.message : String(err) };
+        }
+      }
+    };
+  }
+
+  if (typeof chrome !== 'undefined' && chrome.scripting && typeof chrome.scripting.executeScript === 'function') {
+    primitives['sys.dom.query'] = {
+      description: 'Declaratively extract structured text/attributes from a tab via CSS selectors (zero eval)',
+      paramsSchema: {
+        tab_id: 'number',
+        selector: 'string',
+        all: 'boolean? (default true)',
+        limit: 'number? (default 100)',
+        fields: 'object? ({ key: { selector?, attr? } })'
+      },
+      handler: async (params) => {
+        const tabId = Number(params.tab_id);
+        const selector = String(params.selector || '').trim();
+        if (!Number.isFinite(tabId) || !selector) {
+          throw new Error('sys.dom.query requires tab_id and selector');
+        }
+        const limit = Math.max(1, Math.min(500, Number(params.limit) || 100));
+        const queryAll = params.all !== false;
+        const fields = params.fields && typeof params.fields === 'object' ? params.fields : null;
+
+        const results = await chrome.scripting.executeScript({
+          target: { tabId },
+          args: [selector, queryAll, limit, fields],
+          func: (sel, all, maxItems, fieldSpec) => {
+            const nodes = all ? Array.from(document.querySelectorAll(sel)).slice(0, maxItems) : [document.querySelector(sel)].filter(Boolean);
+            return nodes.map((el) => {
+              if (!fieldSpec) {
+                return {
+                  text: (el.innerText || el.textContent || '').trim(),
+                  href: el.getAttribute('href') || undefined,
+                  src: el.getAttribute('src') || undefined
+                };
+              }
+              const row = {};
+              for (const [key, rule] of Object.entries(fieldSpec)) {
+                const cfg = typeof rule === 'string' ? { selector: rule } : (rule || {});
+                const target = cfg.selector ? el.querySelector(cfg.selector) : el;
+                if (!target) {
+                  row[key] = null;
+                  continue;
+                }
+                row[key] = cfg.attr
+                  ? target.getAttribute(cfg.attr)
+                  : (target.innerText || target.textContent || '').trim();
+              }
+              return row;
+            });
+          }
+        });
+        const items = (results && results[0] && results[0].result) || [];
+        return { tabId, count: items.length, items };
+      }
+    };
+
+    primitives['sys.dom.scroll'] = {
+      description: 'Scroll a tab or container element step-by-step to trigger lazy loading',
+      paramsSchema: { tab_id: 'number', selector: 'string?', steps: 'number?', delay_ms: 'number?', restore: 'boolean?' },
+      handler: async (params) => {
+        const tabId = Number(params.tab_id);
+        if (!Number.isFinite(tabId)) throw new Error('sys.dom.scroll requires tab_id');
+        const selector = String(params.selector || '');
+        const steps = Math.max(1, Math.min(40, Number(params.steps) || 6));
+        const delayMs = Math.max(100, Math.min(3000, Number(params.delay_ms) || 350));
+        const restore = params.restore !== false;
+
+        const results = await chrome.scripting.executeScript({
+          target: { tabId },
+          args: [selector, steps, delayMs, restore],
+          func: async (sel, maxSteps, pauseMs, restorePos) => {
+            const container = (sel && document.querySelector(sel)) || document.scrollingElement || document.documentElement;
+            const startTop = container.scrollTop;
+            const stepPx = Math.max(400, Math.floor((container.clientHeight || window.innerHeight || 720) * 0.8));
+            let moved = 0;
+            for (let i = 0; i < maxSteps; i++) {
+              const maxTop = Math.max(0, container.scrollHeight - (container.clientHeight || window.innerHeight || 720));
+              if (container.scrollTop >= maxTop) break;
+              container.scrollTop = Math.min(maxTop, container.scrollTop + stepPx);
+              moved += 1;
+              await new Promise((r) => setTimeout(r, pauseMs));
+            }
+            const finalHeight = container.scrollHeight;
+            if (restorePos) container.scrollTop = startTop;
+            return { moved, scrollHeight: finalHeight };
+          }
+        });
+        return (results && results[0] && results[0].result) || { moved: 0 };
+      }
+    };
+
+    primitives['sys.dom.act'] = {
+      description: 'Run a basic declarative DOM action (click | wait_for) on a CSS selector',
+      paramsSchema: { tab_id: 'number', action: 'string (click | wait_for)', selector: 'string', timeout_ms: 'number?' },
+      handler: async (params) => {
+        const tabId = Number(params.tab_id);
+        const action = String(params.action || '').trim();
+        const selector = String(params.selector || '').trim();
+        const timeoutMs = Math.max(500, Math.min(30000, Number(params.timeout_ms) || 10000));
+        if (!Number.isFinite(tabId) || !action || !selector) {
+          throw new Error('sys.dom.act requires tab_id, action, and selector');
+        }
+        const results = await chrome.scripting.executeScript({
+          target: { tabId },
+          args: [action, selector, timeoutMs],
+          func: async (act, sel, limitMs) => {
+            const deadline = Date.now() + limitMs;
+            let el = document.querySelector(sel);
+            while (!el && Date.now() < deadline) {
+              await new Promise((r) => setTimeout(r, 250));
+              el = document.querySelector(sel);
+            }
+            if (!el) return { ok: false, found: false };
+            if (act === 'click') el.click();
+            return { ok: true, found: true, action: act };
+          }
+        });
+        const out = (results && results[0] && results[0].result) || { ok: false, found: false };
+        if (!out.ok) throw new Error(`Element not found for selector: ${selector}`);
+        return out;
+      }
+    };
+  }
+
+  if (typeof chrome !== 'undefined' && chrome.storage && chrome.storage.local) {
+    primitives['sys.storage.get'] = {
+      description: 'Read keys from this extension profile storage',
+      paramsSchema: { keys: 'string[]?' },
+      handler: async (params) => {
+        const keys = Array.isArray(params.keys) && params.keys.length > 0 ? params.keys : null;
+        return await chrome.storage.local.get(keys);
+      }
+    };
+  }
+
+  return primitives;
+}
+
 function resolveHandler(commandsMap, commandName) {
   const entry = commandsMap && commandsMap[commandName];
   if (!entry) return null;
@@ -105,7 +322,7 @@ export function createAgentBusClient(config) {
       ? chrome.runtime.getManifest().version
       : '1.0.0')
   );
-  const commands = { ...(config.commands || {}) };
+  const commands = {};
   const alarmName = `agent-bus-watchdog:${extensionId}`;
   const lockKey = `agentBusLock:${extensionId}`;
   const configStorageKey = `agentBusConfig:${extensionId}`;
@@ -124,6 +341,11 @@ export function createAgentBusClient(config) {
     label: config.label ? String(config.label) : ''
   };
   let activeRuntime = { baseUrl: DEFAULT_BASE_URL, token: '' };
+
+  if (config.includeKernelPrimitives !== false) {
+    Object.assign(commands, buildKernelPrimitives(extensionId, getOrCreateInstanceId, loadDeviceConfig));
+  }
+  Object.assign(commands, config.commands || {});
 
   async function getRuntimeConfig() {
     const baseUrl = normalizeBaseUrl(
